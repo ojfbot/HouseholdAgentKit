@@ -11,7 +11,14 @@ Rules this file enforces on itself:
 * Gates (docs/gates.yaml, kit_cli.gates) decide what may start or close. A rung whose gate is blocked or
   unknown never reads GREEN, and `next` never says "climb" a rung whose start gate is not clear.
 
+* A check that is known to pass some broken setup carries a `hole` naming it and its issue. Its rung line and
+  the self-test summary say "unproven" until the hole is closed, so a green never hides a known gap.
+
+* Date lines ask the gate behind the date. A date that has arrived stays on the page, red, until that gate passes.
+
 Exit codes: 0 every rung up to --rung is green and its gate clear; 1 a rung is red or gated; 2 usage error.
+The review, gate and date lines are about what comes after --rung and never change the exit code: CI runs
+`kit doctor --rung 2`, and a date must not turn it red with no commit to blame (R-02). `--rung 3` exits 1 on them.
 """
 
 from __future__ import annotations
@@ -28,7 +35,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import yaml
@@ -81,6 +88,7 @@ class Check:
     needs: list[str]
     proofs: list[Proof] = field(default_factory=list)
     host: bool = False  # true: the answer depends on the machine, so CI's green says nothing about a real host
+    hole: str = ""  # "#<issue> [n]: <a broken setup this check still passes>"; printed as unproven until closed
 
     def __post_init__(self) -> None:
         if not self.proofs:
@@ -609,6 +617,7 @@ CHECKS: list[Check] = [
             Proof("a package nobody audited appears", _write("packages/unaudited-thing/pyproject.toml", "[project]\nname='x'\n")),
             Proof("the register is deleted", _delete(REGISTER)),
         ],
+        hole="#38 [20]: passes when a package is named only in prose, not in the table",
     ),
     Check(
         "lock_fresh",
@@ -616,6 +625,7 @@ CHECKS: list[Check] = [
         lock_fresh,
         WORKSPACE,
         [Proof("a dependency is added without re-locking", _rewrite("packages/kit-gate/pyproject.toml", '"pyyaml>=6"', '"pyyaml>=6", "segno>=1.6"'))],
+        hole="#38 [14]: UV_PROJECT makes it check a different project",
     ),
     Check(
         "workspace_wired",
@@ -629,6 +639,7 @@ CHECKS: list[Check] = [
             ),
             Proof("a member is deleted from disk", _delete("packages/verifier/pyproject.toml")),
         ],
+        hole="#38 [19]: ignores a pyproject.toml under apps/",
     ),
     Check(
         "ports_agree",
@@ -640,6 +651,7 @@ CHECKS: list[Check] = [
             Proof("the registry gives two services one port", _rewrite(PORT_FILES[0], "engine: 8790", "engine: 8765")),
             Proof("the console looks for the engine on the wrong port", _rewrite(PORT_FILES[2], "127.0.0.1:8790", "127.0.0.1:8799")),
         ],
+        hole="#38 [12]: reads three literals; ignores the model and poll-bus ports",
     ),
     Check(
         "runners_hosted",
@@ -651,6 +663,7 @@ CHECKS: list[Check] = [
             Proof("a job hides its runner behind an expression", _rewrite(".github/workflows/ci.yml", "runs-on: ubuntu-24.04", "runs-on: ${{ vars.RUNNER }}")),
             Proof("a workflow runs fork code with secrets", _rewrite(".github/workflows/privacy-guard.yml", "pull_request:", "pull_request_target:")),
         ],
+        hole="#38 [18]: passes on an empty runs-on list and on invented ubuntu-* labels",
     ),
     Check(
         "required_checks_exist",
@@ -661,6 +674,7 @@ CHECKS: list[Check] = [
             Proof("the aggregate job is renamed", _rewrite(".github/workflows/ci.yml", "\n  ci:\n", "\n  ci-all:\n")),
             Proof("the ruleset requires a check nothing produces", _rewrite(".github/rulesets/main.json", '"context": "ci"', '"context": "cross-review"')),
         ],
+        hole="#38 [11]: passes when the ci job is renamed by `name:` or drops a job from `needs`",
     ),
     Check(
         "no_forbidden_files",
@@ -710,6 +724,7 @@ CHECKS: list[Check] = [
             Proof("a vendored Fork C file is edited", _append("packages/discovery-engine/prototypes/fork_c/score_v2.py", "\n# local tweak\n")),
             Proof("a vendored Fork C file goes missing", _delete("packages/discovery-engine/prototypes/fork_c/rubric-v2.yaml")),
         ],
+        hole="#38 [16]: passes with an emptied checksum file",
     ),
     Check(
         "python_pin",
@@ -718,6 +733,7 @@ CHECKS: list[Check] = [
         [".python-version"],
         [Proof("the interpreter is a different patch release", _write(".python-version", "3.12.99\n"))],
         host=True,
+        hole="#38 [21]: accepts a pre-release or another implementation with the same numbers",
     ),
     Check(
         "sync_frozen",
@@ -732,6 +748,7 @@ CHECKS: list[Check] = [
             ),
         ],
         host=True,
+        hole="#38 [15]: passes with an installed package's files removed",
     ),
     Check(
         "hello_world_smoke",
@@ -744,6 +761,7 @@ CHECKS: list[Check] = [
             Proof("hook-fault:reject (every episode ends in an unacceptable cart)", lambda root: None),
         ],
         host=True,
+        hole="#38 [3]: passes with zero episodes",
     ),
     Check(
         "console_on_fixtures",
@@ -755,6 +773,7 @@ CHECKS: list[Check] = [
             Proof("the stage page is missing", _delete("apps/demo-console/web/stage.html")),
         ],
         host=True,
+        hole="#38 [8]: passes with the pages' scripts deleted",
     ),
     Check(
         "ci_runs_locally",
@@ -879,7 +898,15 @@ CHECKS: list[Check] = [
             ),
         ],
     ),
-    Check("ports_free", 2, ports_free, ["contracts/ports.yaml"], [Proof("another process already holds a default port", lambda root: None)], host=True),
+    Check(
+        "ports_free",
+        2,
+        ports_free,
+        ["contracts/ports.yaml"],
+        [Proof("another process already holds a default port", lambda root: None)],
+        host=True,
+        hole="#38 [13]: binds loopback only, and accepts port 0",
+    ),
     Check(
         "review_recorded",
         3,
@@ -972,15 +999,199 @@ def self_test(root: Path = ROOT) -> int:
         f"\n{len(CHECKS)} checks, {proofs} planted breaks: "
         + ("every check went red on its breaks and green on a working setup" if not failed else f"{failed} did not behave; those checks must not gate")
     )
+    if summary := holes_summary():
+        print(summary)
     return 1 if failed else 0
+
+
+def holes_summary() -> str:
+    """One line naming every check that still passes a known broken setup; empty when there is none."""
+    holed = [c for c in CHECKS if c.hole]
+    if not holed:
+        return ""
+    issues = ", ".join(sorted({c.hole.split()[0] for c in holed}))
+    return f"{len(holed)} of these checks still pass a known broken setup that is not planted above ({issues}): {', '.join(c.id for c in holed)}"
 
 
 # ------------------------------------------------------------------------------------------------ report
 
-CALENDAR = [
-    (date(2026, 11, 25), "the engine's stage 0 stops accepting `placement_only`: `discovery_engine run` aborts unless hello world is `pass` from a `full` run"),
-    (date(2026, 11, 28), "the parity-floor waiver in bundles/gate-config.yaml has expired (last day Nov 27): `kit gate` goes red until K19 lands"),
-]
+
+@dataclass
+class Deadline:
+    """A date on which something turns red with no commit. `ask` puts the question to the gate itself, as of a day."""
+
+    when: date  # the first day the gate is red if nothing changes
+    what: str
+    ask: Callable[[Path, date], Result]
+
+
+STAND_IN = "today's reference hello world (iq-reference-tier-none, the stand-in)"
+
+
+def _selected(var: str) -> dict | None:
+    """The JSON object in the file a variable selects. None only when the variable is not set.
+
+    A variable that is set has selected a file. An empty value, a file that cannot be read and JSON that is not an
+    object are errors: the caller reads red on them and never judges a stand-in in the file's place.
+    """
+    if var not in os.environ:
+        return None
+    path = os.environ[var]
+    if not path:
+        raise ValueError(f"{var} is set but empty: unset it or point it at a file")
+    try:
+        got = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{var}={path} cannot be read as JSON ({type(e).__name__}: {e})") from e
+    if not isinstance(got, dict):
+        raise ValueError(f"{var}={path} holds JSON `{json.dumps(got)[:40]}`, not an object")
+    return got
+
+
+def _ask_engine_stage0(root: Path, day: date) -> Result:
+    """Would `discovery_engine run` get past stage 0 on that day, given the hello-world result it will be given?
+
+    That is the file in KIT_HELLO_WORLD_RESULT, the one the run's `hello_world_result` names. Without it, doctor
+    judges today's reference run and says so: a stand-in's verdict is not the setup's verdict.
+    """
+    from discovery_engine import pipeline
+    from kit_eval import hello_world
+
+    try:
+        res = _selected("KIT_HELLO_WORLD_RESULT")
+    except ValueError as e:
+        return Result(False, f"{e}; nothing else was judged in its place")
+    with tempfile.TemporaryDirectory() as tmp:
+        if res is not None:
+            given = os.environ["KIT_HELLO_WORLD_RESULT"]
+            result_file, judged = Path(given), f"judged on {given}"
+        else:
+            res = hello_world.run("full", "doctor", cases_dir=root / "data/seeds/cases")
+            result_file, judged = Path(tmp) / "hello-world.json", f"judged on {STAND_IN}; set KIT_HELLO_WORLD_RESULT to the result the engine run is given"
+            result_file.write_text(json.dumps(res))
+        cfg = pipeline.RunConfig(hello_world_result=str(result_file), as_of=day.isoformat())
+        try:
+            pipeline.stage0(cfg, pipeline.load_seeds()[1], pipeline.e06_ladder.load_cover())
+        except RuntimeError as e:
+            return Result(False, f"hello world is `{res.get('status')}` from a `{res.get('mode')}` run; {e} ({judged})")
+    return Result(True, f"stage 0 accepts hello world `{res.get('status')}` ({judged})")
+
+
+GATE_VARS = ("KIT_GATE_CANDIDATE", "KIT_GATE_BASELINE", "KIT_GATE_DIFF")
+
+
+def _ask_kit_gate(root: Path, day: date) -> Result:
+    """Would `kit gate` be green on that day, with the inputs it is given?
+
+    Those are the files KIT_GATE_CANDIDATE, KIT_GATE_BASELINE and KIT_GATE_DIFF name, read by the loader the
+    `kit gate` command itself uses and judged by the same `run_gate`, so doctor and the command cannot differ.
+    What the command would crash on is red here. Without a candidate, doctor judges today's reference report
+    with no baseline and no diff, and says so.
+    """
+    from kit_cli.__main__ import gate_inputs
+    from kit_gate.gate import GateConfig, run_gate
+
+    cand_path, base_path, diff_path = (os.environ.get(v) for v in GATE_VARS)
+    if cand_path is None:
+        if base_path is not None or diff_path is not None:
+            return Result(
+                False, "KIT_GATE_BASELINE or KIT_GATE_DIFF is set without KIT_GATE_CANDIDATE, which `kit gate` requires; nothing was judged in its place"
+            )
+        from kit_eval.cases import load_cases
+        from kit_eval.report import build_report, load_hook, run_hello_world
+
+        cases, hook = load_cases(str(root / "data/seeds/cases")), load_hook(None)
+        candidate = build_report(run_hello_world(hook, cases, k=5, seed=0), cases, bundle_id="doctor", hook_name=hook.name, k=5)  # `kit eval` defaults
+        baseline = diff = None
+        judged = f"judged on {STAND_IN}'s report, no baseline, no diff; set KIT_GATE_CANDIDATE (and KIT_GATE_BASELINE, KIT_GATE_DIFF) to the real inputs"
+    else:
+        try:
+            candidate, baseline, diff = gate_inputs(cand_path, base_path, diff_path)
+        except (OSError, ValueError) as e:
+            return Result(False, f"`kit gate` cannot read its inputs ({', '.join(GATE_VARS)}): {type(e).__name__}: {e}; nothing else was judged in their place")
+        if not isinstance(candidate, dict):
+            return Result(
+                False, f"KIT_GATE_CANDIDATE={cand_path} holds JSON `{json.dumps(candidate)[:40]}`, not a report; nothing else was judged in its place"
+            )
+        # A baseline or diff that is set but gives nothing (an empty value, a file holding `null`) is "not given"
+        # to `kit gate`. Doctor judges as the command does and says which input was dropped.
+        dropped = [v for v, path, got in ((GATE_VARS[1], base_path, baseline), (GATE_VARS[2], diff_path, diff)) if path is not None and got is None]
+        judged = (
+            f"judged on {cand_path}"
+            + (", with its baseline" if baseline is not None else "")
+            + (" and bundle diff" if diff is not None else "")
+            + "".join(f"; {v} is set but gives nothing, so `kit gate` judges without it" for v in dropped)
+        )
+    try:
+        record = run_gate(candidate, baseline, diff, GateConfig.load(root / "bundles/gate-config.yaml"), day)
+    except Exception as e:
+        return Result(False, f"`kit gate` cannot judge these inputs ({type(e).__name__}: {e}) ({judged})")
+    if record["verdict"] == "green":
+        return Result(True, f"`kit gate` is green ({judged})")
+    return Result(False, "`kit gate` is red: " + "; ".join(record["reasons"]) + f" ({judged})")
+
+
+def deadlines(root: Path) -> list[Deadline]:
+    """The dates are read from the gates' own sources, so moving a date or renewing a waiver moves the line."""
+    from discovery_engine import pipeline
+    from kit_gate.gate import GateConfig
+
+    out = [
+        Deadline(
+            date.fromisoformat(pipeline.PASS_REQUIRED_FROM),
+            "the engine's stage 0 stops accepting `placement_only`: `discovery_engine run` aborts unless hello world is `pass` from a `full` run",
+            _ask_engine_stage0,
+        )
+    ]
+    for w in GateConfig.load(root / "bundles/gate-config.yaml").waivers:
+        until = date.fromisoformat(str(w["until"]))
+        out.append(
+            Deadline(
+                until + timedelta(days=1),
+                f"the {w['metric']} waiver in bundles/gate-config.yaml has expired (last day {until.isoformat()}): `kit gate` goes red",
+                _ask_kit_gate,
+            )
+        )
+    return sorted(out, key=lambda d: d.when)
+
+
+def date_lines(root: Path, today: date) -> tuple[list[str], list[dict]]:
+    """One line per date whose gate is not passing: a countdown before the date, red from the date on.
+
+    A gate is asked today and, before its date, as of its date. A gate already red today reads red now, not as a
+    countdown. The line goes only when the gate passes. A gate that cannot be asked, or a source that cannot be
+    read, is red: silence is not a pass. Each line says which inputs the gate was judged on.
+    """
+    try:
+        found = deadlines(root)
+    except Exception as e:
+        return [f"dates   {'':24} RED     cannot read the dates ({type(e).__name__}: {e}); treat every dated gate as red"], [
+            {"date": None, "days": None, "status": "red", "what": "cannot read the dates", "detail": f"{type(e).__name__}: {e}"}
+        ]
+    lines, rows = [], []
+    for d in found:
+        days = (d.when - today).days
+        try:
+            # Before the date, the gate is asked twice: today, because it may already be red for another reason,
+            # and as of the date, for the countdown. From the date on, it is asked as of today.
+            now = d.ask(root, today)
+            then = d.ask(root, d.when) if days > 0 and now.ok else now
+        except Exception as e:
+            now = then = Result(False, f"could not ask the gate ({type(e).__name__}: {e})")
+        if now.ok and then.ok:
+            continue
+        if not now.ok and days > 0:
+            lines.append(f"date    {d.when.isoformat():24} RED     already, {days} d before its date: {d.what}. Red now: {now.detail}")
+            status = "red"
+        elif days > 0:
+            lines.append(f"date    {d.when.isoformat():24} in {days} d  {d.what}. On the day: {then.detail}")
+            status = "upcoming"
+        else:
+            since = "today" if days == 0 else f"{-days} d ago"
+            lines.append(f"date    {d.when.isoformat():24} RED     {since}: {d.what}. Still red: {now.detail}")
+            status = "red"
+        rows.append({"date": d.when.isoformat(), "days": days, "status": status, "what": d.what, "detail": (now if not now.ok else then).detail})
+    return lines, rows
 
 
 def _gate_verdicts(root: Path, fetch: gates_mod.Fetcher | None) -> tuple[list[gates_mod.Verdict], str | None]:
@@ -1033,24 +1244,28 @@ def run(root: Path = ROOT, upto: int = 2, today: date | None = None, as_json: bo
             first_red = first_red if first_red is not None else rung
             continue
         red = [(c, r) for c, r in rows if not r.ok]
+        holed = [c for c, _ in rows if c.hole]
+        unproven = (
+            f", {len(holed)} unproven (pass a known broken setup, {', '.join(sorted({c.hole.split()[0] for c in holed}))}): {', '.join(c.id for c in holed)}"
+            if holed
+            else ""
+        )
         if red:
             first_red = first_red if first_red is not None else rung
             lines.append(f"rung {rung:<2} {title:24} RED    {red[0][0].id}: {red[0][1].detail}" + (f" (+{len(red) - 1} more)" if len(red) > 1 else "") + gated)
         elif gated:
             first_red = first_red if first_red is not None else rung
-            lines.append(f"rung {rung:<2} {title:24} GATED  {len(rows)}/{len(rows)} checks green{gated} (docs/gates.yaml)")
+            lines.append(f"rung {rung:<2} {title:24} GATED  {len(rows)}/{len(rows)} checks green{unproven}{gated} (docs/gates.yaml)")
         else:
-            lines.append(f"rung {rung:<2} {title:24} GREEN  {len(rows)}/{len(rows)} checks")
+            lines.append(f"rung {rung:<2} {title:24} GREEN  {len(rows)}/{len(rows)} checks{unproven}")
     lines.append(
         f"review  {'independent review':24} {'GREEN ' if review.ok else 'RED   '} {review.detail}" + ("" if review.ok else "; rung 3 does not start without it")
     )
     if gates_broken:
         lines.append(f"gates   {gates_broken}")
     lines.extend(gates_mod.describe(v) for v in verdicts)
-    for when, what in CALENDAR:
-        days = (when - today).days
-        if days >= 0:
-            lines.append(f"date    {when.isoformat():24} in {days} d  {what}")
+    dated, dates = date_lines(root, today)
+    lines.extend(dated)
     if first_red is not None:
         nxt = f"fix rung {first_red} ({RUNG_TITLES[first_red]})"
     elif upto >= 10:
@@ -1064,13 +1279,17 @@ def run(root: Path = ROOT, upto: int = 2, today: date | None = None, as_json: bo
         print(
             json.dumps(
                 {
-                    "rungs": {r: [{"check": c.id, "ok": x.ok, "detail": x.detail, "host": c.host} for c, x in v] for r, v in results.items()},
+                    "rungs": {
+                        r: [{"check": c.id, "ok": x.ok, "detail": x.detail, "host": c.host, "unproven": c.hole or None} for c, x in v]
+                        for r, v in results.items()
+                    },
                     "first_red": first_red,
                     "gates": [
                         {"id": v.gate.id, "milestone": v.gate.milestone, "kind": v.gate.kind, "status": v.status, "pending": v.pending} for v in verdicts
                     ],
                     "gates_broken": gates_broken,
                     "review": {"ok": review.ok, "detail": review.detail},
+                    "dates": dates,
                     "next": nxt,
                     "lines": lines,
                 },
