@@ -87,21 +87,23 @@ def test_gate_red_when_one_part_ok_is_not_the_boolean_true(reports, flag):
     assert working["verdict"] == "green", working["reasons"]
 
 
-def test_gate_red_when_pass_k_case_ids_differ(reports):
+@pytest.mark.parametrize("metric", ["pass_k", "tier0_parity_rate"])
+def test_gate_red_when_case_ids_differ_in_a_metric_given_for_every_case(reports, metric):
     cand, base = reports
-    dropped = sorted(cand["per_case"]["pass_k"])[0]
+    assert set(cand["per_case"][metric]) == {c["case_id"] for c in load_cases(ROOT / "data" / "seeds" / "cases")}
+    dropped = sorted(cand["per_case"][metric])[0]
     failing = copy.deepcopy(cand)
-    failing["per_case"]["pass_k"][dropped] = 0.0
+    failing["per_case"][metric][dropped] = 0.0
     assert run_gate(failing, base, None, CFG, today=TODAY)["verdict"] == "red"  # the regression, while the case is reported
     partial = copy.deepcopy(failing)
-    del partial["per_case"]["pass_k"][dropped]
+    del partial["per_case"][metric][dropped]
     assert partial["case_set_sha"] == base["case_set_sha"]  # the hash does not show the missing case
     for c, b in ((partial, base), (base, partial)):
         rec = run_gate(c, b, None, CFG, today=TODAY)
         step = rec["steps"]["3_rate_metrics"]
         assert rec["verdict"] == "red" and not step["ok"]
-        assert any("pass_k" in r and "case ids differ" in r and dropped in r for r in step["reasons"]), step["reasons"]
-        assert "pass_k" not in step["details"]  # nothing was bootstrapped on the cases that were left
+        assert any(metric in r and "case ids differ" in r and dropped in r for r in step["reasons"]), step["reasons"]
+        assert metric not in step["details"]  # nothing was bootstrapped on the cases that were left
 
 
 @pytest.mark.parametrize("p95", [float("nan"), float("-inf"), float("inf"), -1.0, True], ids=["nan", "-inf", "inf", "negative", "bool"])
