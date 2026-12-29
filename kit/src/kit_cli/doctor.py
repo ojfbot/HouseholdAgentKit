@@ -483,14 +483,23 @@ LOADED_ATTRS = {
     "input": ("src",),
 }
 JS_IMPORT = re.compile(
-    r"""(?:^|[;\n])\s*(?:import|export)\b[^;'"`]*?\bfrom\s*(["'])(.+?)\1"""  # import x from "m"; export {x} from "m"
-    r"""|(?:^|[;\n])\s*import\s*(["'])(.+?)\3"""  # import "m"
-    r"""|\bimport\(\s*(["'])(.+?)\5\s*\)"""  # import("m")
-    r"""|\bimport\(\s*`([^`$]*)`\s*\)"""  # import(`m`), a template literal with no ${...} in it
+    r"""(?:^|[;\n])\s*(?:import|export)\b[^;'"`]*?\bfrom\s*(["'])((?:(?!\1).)+)\1"""  # import x from "m"; export {x} from "m"
+    r"""|(?:^|[;\n])\s*import\s*(["'])((?:(?!\3).)+)\3"""  # import "m"
+    r"""|\bimport\s*\(\s*(["'])((?:(?!\5).)+)\5\s*[,)]"""  # import("m"), import("m", options)
+    r"""|\bimport\s*\(\s*`((?:[^`$\\]|\$(?!\{))+)`\s*[,)]"""  # import(`m`): a template literal with no ${...}; a lone $ is text
 )
 SRCSET_URL = re.compile(r"\s*(\S+)(?:\s+[^,]*)?,?")
-CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
-CSS_REF = re.compile(r"""@import\s+(["'])(.+?)\1|url\(\s*(["'])(.*?)\3\s*\)|url\(\s*([^"')\s][^)\s]*)\s*\)""")
+# A stylesheet read left to right, one token at a time, so a comment marker inside a string is text and a `url()`
+# inside a comment or a string is not a reference. A string ends at its quote or, unclosed, is not a string at all.
+CSS_TOKEN = re.compile(
+    r"""/\*.*?(?:\*/|\Z)"""  # a comment; unclosed, it runs to the end
+    r"""|@import\s+(["'])((?:\\.|(?!\1)[^\n\\])*)\1"""  # @import "m"
+    r"""|url\(\s*(["'])((?:\\.|(?!\3)[^\n\\])*)\3\s*\)"""  # url("m"), which may hold parentheses
+    r"""|url\(\s*([^"')\s][^)\s]*)\s*\)"""  # url(m)
+    r"""|(["'])(?:\\.|(?!\6)[^\n\\])*\6""",  # any other string: skipped
+    re.S | re.I,
+)
+CSS_ESCAPE = re.compile(r"\\(.)", re.S)
 
 
 def urlpath(url: str) -> str:
@@ -537,10 +546,10 @@ def js_refs(js: str) -> list[str]:
 
 
 def css_refs(css: str) -> list[str]:
-    """What a stylesheet fetches: each `@import` and `url()`, outside comments. A quoted URL may hold parentheses."""
+    """What a stylesheet fetches: each `@import` and `url()` that is outside comments and outside other strings."""
     out = []
-    for m in CSS_REF.finditer(CSS_COMMENT.sub("", css)):
-        ref = (m.group(2) or m.group(4) or m.group(5) or "").strip()
+    for m in CSS_TOKEN.finditer(css):
+        ref = CSS_ESCAPE.sub(r"\1", m.group(2) or m.group(4) or "").strip() or (m.group(5) or "").strip()
         if ref and not ref.startswith(("data:", "#")):
             out.append(ref)
     return out

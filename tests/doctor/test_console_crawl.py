@@ -53,6 +53,12 @@ def test_references_a_browser_does_not_load_are_not_fetched(html: str) -> None:
         pytest.param('import("./lazy.js")', ["./lazy.js"], id="dynamic-quoted"),
         pytest.param("import(`./lazy-template.js`)", ["./lazy-template.js"], id="dynamic-template-literal"),
         pytest.param("import(`./${name}.js`)", [], id="dynamic-interpolated-is-out-of-scope"),
+        pytest.param("import(`./price$.js`)", ["./price$.js"], id="dynamic-template-literal-with-a-plain-dollar"),
+        pytest.param("import(`./a$b$$.js`)", ["./a$b$$.js"], id="dynamic-template-literal-with-several-dollars"),
+        pytest.param("import(`./$${name}.js`)", [], id="dynamic-interpolated-after-a-dollar-is-out-of-scope"),
+        pytest.param('import ("./spaced.js")', ["./spaced.js"], id="dynamic-with-a-space-before-the-paren"),
+        pytest.param('import("./data.json", { with: { type: "json" } })', ["./data.json"], id="dynamic-with-import-options"),
+        pytest.param('import("./a" + name)', [], id="dynamic-concatenated-is-out-of-scope"),
     ],
 )
 def test_module_imports_are_found(js: str, want: list[str]) -> None:
@@ -70,6 +76,23 @@ def test_module_imports_are_found(js: str, want: list[str]) -> None:
         pytest.param("background: url('c(d).svg')", ["c(d).svg"], id="url-single-quoted-parens"),
         pytest.param('background: url("data:image/png;base64,AAAA")', [], id="data-url"),
         pytest.param('/* background: url("gone.svg") */ color: red', [], id="commented-out"),
+        pytest.param(
+            '.x::before { content: "/*"; background: url("live.svg"); --end: "*/"; }',
+            ["live.svg"],
+            id="comment-markers-inside-strings-are-text",
+        ),
+        pytest.param(
+            ".x::before { content: '/*'; background: url(live.svg); --end: '*/'; }",
+            ["live.svg"],
+            id="comment-markers-inside-single-quoted-strings",
+        ),
+        pytest.param('.x { content: "a\\"/*"; background: url(live.svg); --end: "*/"; }', ["live.svg"], id="escaped-quote-inside-a-string"),
+        pytest.param('/* "open */ background: url(live.svg); /* close" */', ["live.svg"], id="a-quote-inside-a-comment-opens-no-string"),
+        pytest.param('.x { content: "url(not-a-ref.svg)"; }', [], id="url-text-inside-a-string-is-not-fetched"),
+        pytest.param('.x { content: "unterminated\n background: url(live.svg); }', ["live.svg"], id="a-string-ends-at-the-line-end"),
+        pytest.param('/* never closed\n background: url("gone.svg")', [], id="an-unclosed-comment-runs-to-the-end"),
+        pytest.param('@IMPORT URL("cards.css"); .x { background: URL(a.svg) }', ["cards.css", "a.svg"], id="keywords-in-capitals"),
+        pytest.param('background: url("a\\"b.svg")', ['a"b.svg'], id="escaped-quote-inside-a-url"),
     ],
 )
 def test_stylesheet_references_are_found(css: str, want: list[str]) -> None:
