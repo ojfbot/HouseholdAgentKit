@@ -482,24 +482,69 @@ LOADED_ATTRS = {
     "object": ("data",),
     "input": ("src",),
 }
-JS_IMPORT = re.compile(
-    r"""(?:^|[;\n])\s*(?:import|export)\b[^;'"`]*?\bfrom\s*(["'])((?:(?!\1).)+)\1"""  # import x from "m"; export {x} from "m"
-    r"""|(?:^|[;\n])\s*import\s*(["'])((?:(?!\3).)+)\3"""  # import "m"
-    r"""|\bimport\s*\(\s*(["'])((?:(?!\5).)+)\5\s*[,)]"""  # import("m"), import("m", options)
-    r"""|\bimport\s*\(\s*`((?:[^`$\\]|\$(?!\{))+)`\s*[,)]"""  # import(`m`): a template literal with no ${...}; a lone $ is text
-)
 SRCSET_URL = re.compile(r"\s*(\S+)(?:\s+[^,]*)?,?")
-# A stylesheet read left to right, one token at a time, so a comment marker inside a string is text and a `url()`
-# inside a comment or a string is not a reference. A string ends at its quote or, unclosed, is not a string at all.
-CSS_TOKEN = re.compile(
-    r"""/\*.*?(?:\*/|\Z)"""  # a comment; unclosed, it runs to the end
-    r"""|@import\s+(["'])((?:\\.|(?!\1)[^\n\\])*)\1"""  # @import "m"
-    r"""|url\(\s*(["'])((?:\\.|(?!\3)[^\n\\])*)\3\s*\)"""  # url("m"), which may hold parentheses
-    r"""|url\(\s*([^"')\s][^)\s]*)\s*\)"""  # url(m)
-    r"""|(["'])(?:\\.|(?!\6)[^\n\\])*\6""",  # any other string: skipped
-    re.S | re.I,
+
+# The crawl is not a browser, and it does not pretend to be one. In a script or a stylesheet it finds every place
+# that could name another file (a "site"), reads the plain forms, and reports every other site as unread. It reads
+# the text as written: a reference inside a comment or a string is a reference, so the file it names must exist.
+# The sites are wider than the forms on purpose: a form the crawl cannot read is red, never skipped.
+JS_SITE = re.compile(
+    r"""(?<![\w$.#])import(?![\w$])(?=\s*(?:[("'`{*./]|(?:defer|source)(?![\w$])|[\w$]+\s*(?:,|[*{]|from(?![\w$]))))"""  # the keyword, not prose
+    r"""|(?<![\w$.#])export(?![\w$])(?=\s*[*{])"""  # export * ..., export { ... }
 )
-CSS_ESCAPE = re.compile(r"\\(.)", re.S)
+JS_FORMS = re.compile(
+    r"""import\s*\.\s*meta(?![\w$])"""  # import.meta names no file
+    r"""|import\s*(["'])(?P<side>[^"'`\\\n]+)\1"""  # import "m"
+    r"""|import\s*\(\s*(["'])(?P<dyn>[^"'`\\\n]+)\3\s*[,)]"""  # import("m"), import("m", options)
+    r"""|import\s*\(\s*`(?P<tpl>(?:[^`$\\\n]|\$(?!\{))+)`\s*[,)]"""  # import(`m`) with no ${...}; a lone $ is text
+    r"""|(?:import|export)\s*[\w$\s,{}*]+?\s*from\s*(["'])(?P<static>[^"'`\\\n]+)\6"""  # import x, {y} from "m"; export * from "m"
+    r"""|export\s*\{[\w$\s,]*\}(?=\s*(?:;|\n|\Z))"""  # export { a, b }: names no file
+)
+CSS_SITE = re.compile(r"@import(?![\w-])|(?<![\w-])url\(|(?<![\w-])image-set\(", re.I)
+CSS_FORMS = re.compile(
+    r"""@import\s+(["'])(?P<imp>[^"'\\\n]+)\1"""  # @import "m"
+    r"""|@import\s+(?=url\()"""  # @import url(...): the url() is the next site
+    r"""|url\(\s*(["'])(?P<quoted>(?:(?!\3)[^\\\n])*)\3\s*\)"""  # url("m"), which may hold parentheses
+    r"""|url\(\s*(?P<bare>[^"'()\\\s]*)\s*\)""",  # url(m)
+    re.I,
+)
+JS_TYPES = ("", "module", "text/javascript", "application/javascript")
+
+
+@dataclass
+class Read:
+    """What one file names, and the sites in it the crawl could not read."""
+
+    refs: list[str]
+    unread: list[str]  # "line N: `the text there`"
+
+
+def _read(text: str, site: re.Pattern[str], forms: re.Pattern[str]) -> Read:
+    out = Read([], [])
+    done = 0
+    for at in site.finditer(text):
+        if at.start() < done:  # inside a reference already read, such as `url(` inside a data URL
+            continue
+        m = forms.match(text, at.start())
+        if not m:
+            line = text.count("\n", 0, at.start()) + 1
+            out.unread.append(f"line {line}: `{text[at.start() : at.start() + 60].splitlines()[0].strip()}`")
+            continue
+        done = m.end()
+        ref = next((v for v in m.groupdict().values() if v is not None), "").strip()
+        if ref and not ref.startswith(("data:", "#")):
+            out.refs.append(ref)
+    return out
+
+
+def js_read(js: str) -> Read:
+    """The modules a script names by `import` or `export ... from`, as written. A computed specifier is unread."""
+    return _read(js, JS_SITE, JS_FORMS)
+
+
+def css_read(css: str) -> Read:
+    """What a stylesheet names by `@import` or `url()`, as written. Escapes, `image-set()` and comments inside a reference are unread."""
+    return _read(css, CSS_SITE, CSS_FORMS)
 
 
 def urlpath(url: str) -> str:
@@ -508,18 +553,24 @@ def urlpath(url: str) -> str:
     return urlsplit(url).path
 
 
-def html_refs(html: str, page_url: str) -> list[str]:
-    """Absolute URLs of what a browser fetches while loading this page, resolved against the first `<base href>`.
+def html_read(html: str, page_url: str) -> Read:
+    """Absolute URLs of what this page names, resolved against the first `<base href>`.
 
-    An HTML parser, not a pattern: it skips comments, takes any spacing or quoting around `=`, and reads `srcset`.
+    An HTML parser, not a pattern: it skips HTML comments, takes any spacing or quoting around `=`, and reads
+    `srcset`. Inline `<script>` and `<style>` text and `style=` attributes are read as scripts and stylesheets.
+    An import map changes what every import means, so a page with one is unread.
     """
     from html.parser import HTMLParser
     from urllib.parse import urljoin
 
-    found: list[tuple[str, str]] = []  # (tag, raw reference)
+    found: list[str] = []
+    unread: list[str] = []
     base: list[str] = []
+    inline: list[tuple[str, str]] = []  # ("js" or "css", text)
 
     class Collect(HTMLParser):
+        inside: str | None = None
+
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             values = {k: v for k, v in attrs if v is not None}
             if tag == "base" and "href" in values and not base:
@@ -529,30 +580,39 @@ def html_refs(html: str, page_url: str) -> list[str]:
                 if not value:
                     continue
                 if attr == "srcset":  # "url [descriptor], ...": the URL runs to whitespace and may itself hold commas
-                    found.extend((tag, m.group(1).rstrip(",")) for m in SRCSET_URL.finditer(value))
+                    found.extend(m.group(1).rstrip(",") for m in SRCSET_URL.finditer(value))
                 else:
-                    found.append((tag, value))
+                    found.append(value)
+            if "style" in values:
+                inline.append(("css", values["style"]))
+            self.inside = None
+            if tag == "style":
+                self.inside = "css"
+            elif tag == "script" and "src" not in values:
+                kind = values.get("type", "").strip().lower()
+                if kind == "importmap":
+                    unread.append(f'line {self.getpos()[0]}: `<script type="importmap">`')
+                elif kind in JS_TYPES:
+                    self.inside = "js"
 
-        handle_startendtag = handle_starttag
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            self.handle_starttag(tag, attrs)
+            self.inside = None
+
+        def handle_endtag(self, tag: str) -> None:
+            self.inside = None
+
+        def handle_data(self, data: str) -> None:
+            if self.inside:
+                inline.append((self.inside, data))
 
     Collect(convert_charrefs=True).feed(html)
+    for kind, text in inline:
+        got = js_read(text) if kind == "js" else css_read(text)
+        found += got.refs
+        unread += [f"inline {'script' if kind == 'js' else 'style'}, {u}" for u in got.unread]
     root = urljoin(page_url, base[0]) if base else page_url
-    return [urljoin(root, ref) for _, ref in found if not ref.startswith(("data:", "#", "javascript:"))]
-
-
-def js_refs(js: str) -> list[str]:
-    """Module specifiers a script imports. An import whose specifier is built at run time is out of scope."""
-    return [m.group(2) or m.group(4) or m.group(6) or m.group(7) for m in JS_IMPORT.finditer(js)]
-
-
-def css_refs(css: str) -> list[str]:
-    """What a stylesheet fetches: each `@import` and `url()` that is outside comments and outside other strings."""
-    out = []
-    for m in CSS_TOKEN.finditer(css):
-        ref = CSS_ESCAPE.sub(r"\1", m.group(2) or m.group(4) or "").strip() or (m.group(5) or "").strip()
-        if ref and not ref.startswith(("data:", "#")):
-            out.append(ref)
-    return out
+    return Read([urljoin(root, ref) for ref in found if not ref.startswith(("data:", "#", "javascript:"))], unread)
 
 
 CONSOLE_PAGES = ("/", "/p")  # the stage and the phone join page
@@ -563,8 +623,8 @@ def _console_crawl(base: str) -> tuple[list[str], int]:
 
     A page that loads while its script, stylesheet or an imported module answers 404 is a blank screen on stage,
     so every reference in the HTML (parsed, `<base href>` honoured), every import in the JavaScript and every
-    `@import` or `url()` in the CSS is fetched too. URLs a script builds at run time (the QR image, the
-    recordings, an import whose specifier is computed) are not seen here.
+    `@import` or `url()` in the CSS is fetched too. A reference in a form the crawl does not read is a problem,
+    not a skip. URLs a script builds at run time without `import` (the QR image, the recordings) are not seen here.
     """
     import urllib.error
     import urllib.parse
@@ -591,14 +651,18 @@ def _console_crawl(base: str) -> tuple[list[str], int]:
             if "<html" not in body.lower():
                 problems.append(f"{path} is not an HTML page")
                 continue
-            refs = html_refs(body, base + path)  # already resolved, against the page's <base href> if it has one
+            read = html_read(body, base + path)  # already resolved, against the page's <base href> if it has one
         elif path.endswith((".js", ".mjs")) or "javascript" in kind:
-            refs = js_refs(body)  # a module resolves against its own URL
+            read = js_read(body)  # a module resolves against its own URL
         elif path.endswith(".css") or "text/css" in kind:
-            refs = css_refs(body)  # so does a stylesheet
+            read = css_read(body)  # so does a stylesheet
         else:
-            refs = []
-        for ref in refs:
+            read = Read([], [])
+        if read.unread:
+            problems.append(
+                f"{path} names {len(read.unread)} file(s) in a form the check does not read, so it cannot say they exist: {'; '.join(read.unread[:2])}"
+            )
+        for ref in read.refs:
             target = urllib.parse.urlsplit(urllib.parse.urljoin(base + path, ref))
             if f"{target.scheme}://{target.netloc}" == base:  # same origin only: the console runs offline
                 queue.append((target.path, path))
@@ -645,7 +709,9 @@ def console_on_fixtures(root: Path) -> Result:
             if problems:
                 return Result(
                     False,
-                    "console is up but its pages would not load: " + "; ".join(problems[:3]) + (f" (+{len(problems) - 3} more)" if len(problems) > 3 else ""),
+                    "console is up, but not every file its pages name was found: "
+                    + "; ".join(problems[:3])
+                    + (f" (+{len(problems) - 3} more)" if len(problems) > 3 else ""),
                 )
             if fetched <= len(CONSOLE_PAGES):
                 return Result(False, "console pages reference no script or stylesheet; nothing would render")
@@ -943,6 +1009,22 @@ CHECKS: list[Check] = [
             Proof(
                 "a script imports a missing module through a template literal",
                 _append("apps/demo-console/web/js/stage.js", "\nimport(`./missing-lazy.js`);\n"),
+            ),
+            Proof(
+                "a script names a module the check cannot read (a computed import)",
+                _append("apps/demo-console/web/js/stage.js", "\nconst late = './dom';\nimport(late + '.js');\n"),
+            ),
+            Proof(
+                "a stylesheet names a file the check cannot read (a comment inside `url()`)",
+                _append("apps/demo-console/web/css/console.css", '\n.late { background: url("art.svg" /* later */); }\n'),
+            ),
+            Proof(
+                "a page uses an import map (every import then means something the check cannot read)",
+                _rewrite("apps/demo-console/web/stage.html", "<head>", '<head>\n<script type="importmap">{"imports": {}}</script>'),
+            ),
+            Proof(
+                "a page's inline script imports a missing module",
+                _rewrite("apps/demo-console/web/phone.html", "</body>", '<script type="module">import "/static/js/missing-inline.js";</script>\n</body>'),
             ),
             Proof(
                 # Without the <base>, "static/js/phone.js" from /p is the real script, so only a crawl that honours
