@@ -361,10 +361,11 @@ def _job_needs(job: dict) -> list[str]:
 
 
 def _reported_through(jobs: dict, aggregate: str) -> set[str]:
-    """The jobs whose failure makes an aggregate red: its needs, and what they wait for.
+    """The jobs whose failure makes an aggregate red: everything it needs, directly or through other jobs.
 
-    The aggregate demands `success` of each need. A need with no `if:` is skipped, not run, when a job it needs
-    fails, so the aggregate reports that job too. A need with an `if:` may run and pass anyway: the chain stops there.
+    This holds only for the two job shapes `check.graph_problems` allows. The aggregate demands `success` of each
+    need. A plain need is skipped, not run, when a job it needs fails; a need that is itself an aggregate runs and
+    fails. Either way the need is not `success`, so the failure reaches the aggregate.
     """
     seen: set[str] = set()
     todo = [aggregate]
@@ -372,8 +373,7 @@ def _reported_through(jobs: dict, aggregate: str) -> set[str]:
         for need in _job_needs(jobs.get(todo.pop()) or {}):
             if need not in seen:
                 seen.add(need)
-                if "if" not in (jobs.get(need) or {}):
-                    todo.append(need)
+                todo.append(need)
     return seen
 
 
@@ -391,10 +391,17 @@ def required_checks_exist(root: Path) -> Result:
     problems = []
     for wf_name in sorted({emitted[c][0] for c in want}):
         jobs = workflows[wf_name].get("jobs") or {}
+        # The coverage rule below is only true of the job shapes kit check accepts. Any other graph (another `if:`,
+        # a need that names no job, a cycle) is refused here by kit check's own validation, not reasoned about.
+        refused = check_mod.graph_problems(wf_name, workflows[wf_name])
+        if refused:
+            problems.append(f"{wf_name}: its jobs are not a shape this check can judge ({'; '.join(refused[:2])})")
+            continue
         required = {emitted[c][1] for c in want if emitted[c][0] == wf_name}
         # A required job reports itself. A required aggregate (`if: always()` and one step that fails unless every
-        # need succeeded: kit check's definition) also reports what it needs. Any other required job reports nothing
-        # it needs: when a need fails it is skipped, and GitHub counts a skipped required check as passed.
+        # need succeeded: kit check's definition) also reports everything it needs, directly or through other jobs.
+        # A required plain job reports nothing it needs: when a need fails it is skipped, and GitHub counts a
+        # skipped required check as passed.
         covered = set(required)
         for job_id in required:
             if check_mod.is_aggregate(jobs[job_id]):
@@ -542,83 +549,106 @@ def python_pin(root: Path, running: str | None = None) -> Result:
     return Result(running == want, f"CPython {running}" if running == want else f"running CPython {running}, the pin is {want}")
 
 
+TOP_LEVEL_PROBE = """
+import importlib.metadata as md, json, sys
+out = {}
+for name in json.loads(sys.argv[1]):
+    try:
+        text = md.distribution(name).read_text("top_level.txt")
+    except md.PackageNotFoundError:
+        out[name] = "not installed"
+        continue
+    out[name] = [line.strip() for line in text.splitlines() if line.strip()] if text is not None else "no top_level.txt"
+print(json.dumps(out))
+"""
+
 IMPORT_PROBE = """
 import importlib, importlib.metadata as md, json, sys
 workspace = json.loads(sys.argv[1])  # [[module, attribute or null], ...]: what the workspace's own code imports
-declared = json.loads(sys.argv[2])  # the packages the workspace members declare: each ships with an __init__.py
-unimportable, missing = [], []
-for name in declared:
+provided = json.loads(sys.argv[2])  # the top-level names the workspace members' distributions provide
+failed, missing = {}, []  # failed: module -> why, each module once
+for name in provided:
     try:
         if getattr(importlib.import_module(name), "__file__", None) is None:
-            unimportable.append(f"{name} (its __init__.py is gone: it imports as an empty namespace)")
-    except Exception:
-        pass  # reported below, with every other top-level module
-for name in sorted(n for n in md.packages_distributions() if not n.startswith("_")):
+            failed[name] = "imports as a namespace package, so its __init__.py is gone; this check does not support an intended namespace package"
+    except Exception as e:
+        failed[name] = type(e).__name__
+for name in sorted(n for n in md.packages_distributions() if not n.startswith("_") and n not in failed and n not in provided):
     try:
         importlib.import_module(name)
     except Exception as e:
-        unimportable.append(f"{name} ({type(e).__name__})")
+        failed[name] = type(e).__name__
 for module, attr in workspace:
+    target = f"{module}.{attr}" if attr else module
     try:
-        importlib.import_module(f"{module}.{attr}" if attr else module)
+        importlib.import_module(target)
     except ModuleNotFoundError as e:
-        if not attr or e.name != f"{module}.{attr}":
-            unimportable.append(f"{module}.{attr or ''} ({type(e).__name__}: {e})".replace(". (", " ("))
+        if not attr or e.name != target:
+            failed.setdefault(target, f"{type(e).__name__}: {e}")
             continue
         try:
             getattr(importlib.import_module(module), attr)  # `from module import name` of a function or class
         except Exception as e2:
-            unimportable.append(f"{module}.{attr} ({type(e2).__name__})")
+            failed.setdefault(target, type(e2).__name__)
     except Exception as e:
-        unimportable.append(f"{module}.{attr or ''} ({type(e).__name__}: {e})")
+        failed.setdefault(target, f"{type(e).__name__}: {e}")
 for dist in md.distributions():
     for f in dist.files or []:
         if "__pycache__" not in f.parts and not f.locate().exists():
             missing.append(f"{dist.metadata['Name']}: {f}")
-print(json.dumps({"unimportable": unimportable, "missing": missing}))
+print(json.dumps({"unimportable": [f"{name} ({why})" for name, why in failed.items()], "missing": missing}))
 """
 
 
-def _workspace_packages(root: Path) -> dict[str, Path]:
-    """Import name -> source directory of every package the workspace members declare.
+def _workspace_packages(root: Path, python: Path | str) -> tuple[dict[str, Path], list[str]]:
+    """Import name -> source location of every top-level name the workspace members' distributions provide.
 
-    Read from each member's pyproject.toml (setuptools `packages.find`), not from the `__init__.py` files on disk, so
-    a package is still known when its initializer, or its whole directory, is gone. A member that names no package
-    is read from the directories under its source root.
+    The names come from the installed distributions themselves (`top_level.txt`), read by the environment's own
+    interpreter: the build wrote them, so this does not re-implement setuptools' package discovery, and a package
+    is still known when its `__init__.py` or its whole directory is gone. Returns (packages, problems). A member
+    that is not installed, or whose distribution does not say what it provides, is a problem, never a skip.
     """
-    out: dict[str, Path] = {}
+    homes: dict[str, Path] = {}  # distribution name -> member directory
+    problems: list[str] = []
     for member in _members(root):
         for home in sorted(root.glob(member)):
             try:
-                project = tomllib.loads((home / "pyproject.toml").read_text())
-            except (OSError, tomllib.TOMLDecodeError):
-                continue
-            packages = project.get("tool", {}).get("setuptools", {}).get("packages", {})
-            find = packages.get("find", {}) if isinstance(packages, dict) else {}
-            wheres = [home / w for w in find.get("where") or (["src"] if (home / "src").is_dir() else ["."])]
-            names = {str(pattern).rstrip("*").rstrip(".").split(".")[0] for pattern in find.get("include") or []} - {""}
-            if not names:
-                names = {d.name for w in wheres if w.is_dir() for d in w.iterdir() if d.is_dir() and d.name.isidentifier() and any(d.rglob("*.py"))}
-            for name in sorted(names):
-                out[name] = next((w / name for w in wheres if (w / name).is_dir()), wheres[0] / name)
-    return out
+                homes[str(tomllib.loads((home / "pyproject.toml").read_text())["project"]["name"])] = home
+            except (OSError, tomllib.TOMLDecodeError, KeyError) as e:
+                problems.append(f"{home.relative_to(root)}: cannot read its project name ({type(e).__name__})")
+    probe = subprocess.run([str(python), "-I", "-c", TOP_LEVEL_PROBE, json.dumps(sorted(homes))], cwd=root, capture_output=True, text=True)
+    if probe.returncode != 0:
+        return {}, [*problems, f"the environment's interpreter could not list what the workspace provides: {probe.stderr.strip()[-160:]}"]
+    out: dict[str, Path] = {}
+    for dist, names in json.loads(probe.stdout).items():
+        if isinstance(names, str):  # "not installed" or "no top_level.txt"
+            problems.append(f"{dist} ({homes[dist].relative_to(root)}): {names}, so the check cannot tell which packages it provides")
+            continue
+        if not names:
+            problems.append(f"{dist} ({homes[dist].relative_to(root)}): provides no package")
+        for name in names:
+            bases = [homes[dist] / "src", homes[dist]]
+            out[name] = next(
+                (b / name for b in bases if (b / name).is_dir()), next((b / f"{name}.py" for b in bases if (b / f"{name}.py").is_file()), bases[0] / name)
+            )
+    return out, problems
 
 
-def _workspace_imports(root: Path) -> list[tuple[str, str | None]]:
+def _workspace_imports(packages: dict[str, Path]) -> list[tuple[str, str | None]]:
     """Every import of a workspace package by the workspace's own source, as (module, name or None).
 
     An editable install lists no source files in its metadata, so a deleted module is only noticed when
     something imports it; the `kit` commands import theirs inside functions. This finds each such import.
+    `packages` is what `_workspace_packages` returns.
     """
     import ast
 
-    packages = _workspace_packages(root)
     found: set[tuple[str, str | None]] = set()
     for top, pkg_dir in packages.items():
-        for py in pkg_dir.rglob("*.py") if pkg_dir.is_dir() else ():
+        for py in pkg_dir.rglob("*.py") if pkg_dir.is_dir() else ([pkg_dir] if pkg_dir.is_file() else []):
             if "__pycache__" in py.parts:
                 continue
-            here = ".".join([top, *py.relative_to(pkg_dir).with_suffix("").parts]).removesuffix(".__init__")
+            here = top if pkg_dir.is_file() else ".".join([top, *py.relative_to(pkg_dir).with_suffix("").parts]).removesuffix(".__init__")
             try:
                 tree = ast.parse(py.read_text())
             except SyntaxError:
@@ -649,7 +679,14 @@ def sync_frozen(root: Path) -> Result:
     python = root / ".venv/bin/python"
     if not python.exists():
         return Result(False, "environment has no interpreter at .venv/bin/python: run `uv sync --frozen`")
-    targets, declared = json.dumps(_workspace_imports(root)), sorted(_workspace_packages(root))
+    packages, unknown = _workspace_packages(root, python)
+    if unknown:
+        return Result(
+            False,
+            "environment matches uv.lock on paper, but the check cannot tell what the workspace provides (run `uv sync --frozen --reinstall`): "
+            + "; ".join(unknown[:3]),
+        )
+    targets, declared = json.dumps(_workspace_imports(packages)), sorted(packages)
     probe = subprocess.run([str(python), "-I", "-c", IMPORT_PROBE, targets, json.dumps(declared)], cwd=root, capture_output=True, text=True)
     if probe.returncode != 0:
         return Result(False, f"the environment's interpreter could not run the import probe: {probe.stderr.strip()[-160:]}")
@@ -1088,7 +1125,7 @@ def _remove_installed(module: str) -> Callable[[Path], None]:
         if not found:
             raise FileNotFoundError(f"{module} is not installed in the working copy; the break cannot be planted")
         for d in found:
-            shutil.rmtree(d)
+            shutil.rmtree(d) if d.is_dir() else d.unlink()
 
     return go
 
@@ -1250,6 +1287,15 @@ CHECKS: list[Check] = [
                 ),
             ),
             Proof(
+                # It then runs after a red lint and can pass, so `ci` would be green: a shape the check refuses.
+                "a job the aggregate waits for is told to run even when a job it needs failed",
+                _rewrite(".github/workflows/ci.yml", "\n  tests:\n", "\n  tests:\n    if: always()\n    needs: [lint]\n"),
+            ),
+            Proof(
+                "the aggregate waits for a job that does not exist",
+                _rewrite(".github/workflows/ci.yml", "needs: [lint, tests, contracts, doctor]", "needs: [lint, tests, contracts, doctor, build]"),
+            ),
+            Proof(
                 "the aggregate's step stops checking its jobs' results",
                 _rewrite(
                     ".github/workflows/ci.yml",
@@ -1341,6 +1387,10 @@ CHECKS: list[Check] = [
             Proof("a workspace package loses its initializer alone", _delete("packages/kit-gate/src/kit_gate/__init__.py")),
             Proof("a workspace package's whole source directory is deleted", lambda root: shutil.rmtree(root / "packages/kit-gate/src/kit_gate")),
             Proof("an installed package's files are removed and its metadata left", _remove_installed("yaml")),
+            Proof(
+                "a workspace member's installed record of the packages it provides is deleted",
+                _remove_installed("kit_gate-*.dist-info/top_level.txt"),
+            ),
             Proof(
                 "never synced, with UV_PROJECT pointing the check at a synced project",
                 lambda root: shutil.rmtree(root / ".venv"),

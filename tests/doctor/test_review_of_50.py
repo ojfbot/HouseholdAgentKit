@@ -98,26 +98,56 @@ def test_an_aggregate_covers_what_its_needs_wait_for(tmp_path: Path) -> None:
     assert res.ok, res.detail
 
 
-def test_an_aggregate_does_not_cover_past_a_job_that_runs_anyway(tmp_path: Path) -> None:
-    """`tests` has `if: always()`: it runs and can pass after a red build, so `ci` is green and nothing reports build."""
-    jobs = {"build": PLAIN, "tests": {**PLAIN, "if": "always()", "needs": ["build"]}, "ci": {**AGGREGATE, "needs": ["tests"]}}
+def test_a_nested_aggregate_passes_a_failure_on(tmp_path: Path) -> None:
+    """Third review: `tests` is itself an aggregate over `build`. It runs and fails when build fails, so `ci` is red."""
+    jobs = {"build": PLAIN, "tests": {**AGGREGATE, "needs": ["build"]}, "ci": {**AGGREGATE, "needs": ["tests"]}}
     res = doctor.required_checks_exist(_repo(tmp_path, ["ci"], jobs))
-    assert not res.ok and "build" in res.detail
+    assert res.ok, res.detail
 
 
-def _workspace(tmp_path: Path) -> Path:
-    """Two members: `pkg_b` imports from `pkg_a`, each declared to setuptools by name."""
-    (tmp_path / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["a", "b"]\n')
+REFUSED_GRAPHS = {
+    # `tests` runs and can pass after a red build, so `ci` would be green and nothing would report build.
+    "a plain job with `if: always()`": (
+        ["ci"],
+        {"build": PLAIN, "tests": {**PLAIN, "if": "always()", "needs": ["build"]}, "ci": {**AGGREGATE, "needs": ["tests"]}},
+    ),
+    # Same meaning as no `if:`, but the check judges two shapes only and says so; kit check refuses it too.
+    "a plain job with `if: success()`": (
+        ["ci"],
+        {"build": PLAIN, "tests": {**PLAIN, "if": "success()", "needs": ["build"]}, "ci": {**AGGREGATE, "needs": ["tests"]}},
+    ),
+    # GitHub skips lint, then tests, and counts both skipped required checks as passed: nothing ran.
+    "a required job switched off with `if: false`": (["lint", "tests"], {"lint": {**PLAIN, "if": False}, "tests": {**PLAIN, "needs": ["lint"]}}),
+    # GitHub cannot schedule either of these, so the required checks would never report.
+    "required jobs that need each other": (["lint", "tests"], {"lint": {**PLAIN, "needs": ["tests"]}, "tests": {**PLAIN, "needs": ["lint"]}}),
+    "an aggregate that needs a job that does not exist": (["ci"], {"ci": {**AGGREGATE, "needs": ["missing"]}}),
+}
+
+
+@pytest.mark.parametrize(("required", "jobs"), REFUSED_GRAPHS.values(), ids=REFUSED_GRAPHS.keys())
+def test_a_job_graph_the_check_cannot_judge_is_red_and_says_so(required: list[str], jobs: dict, tmp_path: Path) -> None:
+    """Third review: the coverage rule is only true of two job shapes. Every other graph is refused, by kit check's own validation."""
+    res = doctor.required_checks_exist(_repo(tmp_path, required, jobs))
+    assert not res.ok, res.detail
+    assert "not a shape this check can judge" in res.detail
+
+
+def test_doctor_refuses_exactly_the_graphs_kit_check_refuses(tmp_path: Path) -> None:
+    from kit_cli import check
+
+    for label, (_required, jobs) in REFUSED_GRAPHS.items():
+        assert check.graph_problems("ci.yml", {"jobs": jobs}), label
+
+
+def _workspace(tmp_path: Path) -> dict[str, Path]:
+    """Two packages: `pkg_b` imports from `pkg_a`. Returns the mapping `_workspace_packages` would give for them."""
     for member, pkg in (("a", "pkg_a"), ("b", "pkg_b")):
         (tmp_path / member / "src" / pkg).mkdir(parents=True)
-        (tmp_path / member / "pyproject.toml").write_text(
-            f'[project]\nname = "{member}-dist"\nversion = "0"\n[tool.setuptools.packages.find]\nwhere = ["src"]\ninclude = ["{pkg}*"]\n'
-        )
     (tmp_path / "a/src/pkg_a/__init__.py").write_text("")
     (tmp_path / "a/src/pkg_a/mod.py").write_text("def f(): ...\n")
     (tmp_path / "a/src/pkg_a/other.py").write_text("")
     (tmp_path / "b/src/pkg_b/__init__.py").write_text("def go():\n    from pkg_a.mod import f\n    return f\n")
-    return tmp_path
+    return {"pkg_a": tmp_path / "a/src/pkg_a", "pkg_b": tmp_path / "b/src/pkg_b"}
 
 
 def test_workspace_imports_are_found_on_a_whole_workspace(tmp_path: Path) -> None:
@@ -126,29 +156,66 @@ def test_workspace_imports_are_found_on_a_whole_workspace(tmp_path: Path) -> Non
 
 def test_a_package_that_lost_its_initializer_is_still_a_workspace_package(tmp_path: Path) -> None:
     """Second review: with `__init__.py` and the module both gone, the import of that module must still be a target."""
-    root = _workspace(tmp_path)
-    (root / "a/src/pkg_a/__init__.py").unlink()
-    (root / "a/src/pkg_a/mod.py").unlink()
-    assert ("pkg_a.mod", "f") in doctor._workspace_imports(root)
+    packages = _workspace(tmp_path)
+    (packages["pkg_a"] / "__init__.py").unlink()
+    (packages["pkg_a"] / "mod.py").unlink()
+    assert ("pkg_a.mod", "f") in doctor._workspace_imports(packages)
 
 
 def test_a_package_whose_directory_is_gone_is_still_a_workspace_package(tmp_path: Path) -> None:
     import shutil
 
-    root = _workspace(tmp_path)
-    shutil.rmtree(root / "a/src/pkg_a")
-    assert ("pkg_a.mod", "f") in doctor._workspace_imports(root)
+    packages = _workspace(tmp_path)
+    shutil.rmtree(packages["pkg_a"])
+    assert ("pkg_a.mod", "f") in doctor._workspace_imports(packages)
 
 
-def test_every_declared_workspace_package_is_named(tmp_path: Path) -> None:
-    """Each member's package is known from its pyproject.toml, with or without files on disk."""
-    import shutil
+def test_the_real_workspace_names_all_its_packages_from_what_is_installed() -> None:
+    """Third review: the names come from the installed distributions, not from a reading of setuptools' patterns."""
+    import sys
 
-    root = _workspace(tmp_path)
-    shutil.rmtree(root / "a/src/pkg_a")
-    assert doctor._workspace_packages(root).keys() >= {"pkg_a", "pkg_b"}
+    packages, problems = doctor._workspace_packages(doctor.ROOT, sys.executable)
+    assert problems == []
+    assert set(packages) == {"kit_cli", "kit_contracts", "mock_gateway", "kit_verifier", "kit_eval", "kit_gate", "card_writer", "discovery_engine"}
+    assert all(d.is_dir() for d in packages.values())
 
 
-def test_the_real_workspace_names_all_its_packages() -> None:
-    want = {"kit_cli", "kit_contracts", "mock_gateway", "kit_verifier", "kit_eval", "kit_gate", "card_writer", "discovery_engine"}
-    assert set(doctor._workspace_packages(doctor.ROOT)) == want
+def test_a_member_that_is_not_installed_is_a_problem_not_a_skip(tmp_path: Path) -> None:
+    import sys
+
+    (tmp_path / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["a"]\n')
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a/pyproject.toml").write_text('[project]\nname = "pr50-never-installed"\nversion = "0"\n')
+    packages, problems = doctor._workspace_packages(tmp_path, sys.executable)
+    assert packages == {}
+    assert len(problems) == 1 and "pr50-never-installed" in problems[0] and "not installed" in problems[0]
+
+
+def _probe(provided: list[str], path: Path) -> dict:
+    """Run the import probe in a fresh interpreter that can also import from `path`."""
+    import subprocess
+    import sys
+
+    code = f"import sys; sys.path.insert(0, {str(path)!r}); exec({doctor.IMPORT_PROBE!r})"
+    out = subprocess.run([sys.executable, "-c", code, "[]", json.dumps(provided)], capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def test_a_provided_package_that_cannot_be_imported_is_reported_by_the_probe_itself(tmp_path: Path) -> None:
+    """Third review: the probe left this to a later loop over metadata, which may not list the name at all."""
+    report = _probe(["pr50_absent"], tmp_path)
+    assert [u for u in report["unimportable"] if u.startswith("pr50_absent ")] == ["pr50_absent (ModuleNotFoundError)"]
+
+
+def test_a_provided_package_with_no_initializer_is_reported_and_the_limit_is_stated(tmp_path: Path) -> None:
+    (tmp_path / "pr50_ns").mkdir()
+    (tmp_path / "pr50_ns/mod.py").write_text("")
+    report = _probe(["pr50_ns"], tmp_path)
+    hit = [u for u in report["unimportable"] if u.startswith("pr50_ns ")]
+    assert len(hit) == 1 and "__init__.py is gone" in hit[0] and "does not support an intended namespace package" in hit[0]
+
+
+def test_a_provided_package_that_imports_is_not_reported(tmp_path: Path) -> None:
+    (tmp_path / "pr50_ok").mkdir()
+    (tmp_path / "pr50_ok/__init__.py").write_text("")
+    assert not [u for u in _probe(["pr50_ok"], tmp_path)["unimportable"] if u.startswith("pr50_ok")]

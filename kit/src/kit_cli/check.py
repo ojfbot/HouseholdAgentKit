@@ -132,27 +132,41 @@ def steps(root: Path) -> list[Step]:
     return [s for j in jobs(root) for s in j.steps]
 
 
+def graph_problems(name: str, wf: dict) -> list[str]:
+    """What stops a workflow's job graph from being one of the two shapes kit check (and `kit doctor`) can judge.
+
+    The shapes: a plain job with no `if:`, which runs only when every job it needs succeeded, and the standard
+    aggregate. Any other `if:`, a need that names no job and a dependency cycle are refused.
+    """
+    bad = []
+    jobs_ = wf.get("jobs") or {}
+    ids = set(jobs_.keys())
+    for job_id, job in jobs_.items():
+        where = f"{name}:{job_id}"
+        agg = is_aggregate(job)
+        if "if" in job and not agg:
+            bad.append(f"{where} has a job `if:`; kit check would run it unconditionally")
+        if not agg and _needs(job) and str(job.get("if", "")).strip() == "always()":
+            bad.append(f"{where} looks like an aggregate but is not the standard needs check; kit check cannot evaluate it")
+        bad += [f"{where} needs {n}, which is not a job in {name}" for n in _needs(job) if n not in ids]
+    cycle = _cycle({str(k): _needs(v) for k, v in jobs_.items()})
+    if cycle:
+        bad.append(f"{name} has a dependency cycle ({' -> '.join(cycle)}), which GitHub cannot schedule")
+    return bad
+
+
 def runner_only(root: Path) -> list[str]:
     """Everything in the pull-request workflows that `kit check` cannot run as GitHub does."""
     bad = []
     for name, wf in workflows(root).items():
         if not _on_pull_request(wf):
             continue
-        ids = set((wf.get("jobs") or {}).keys())
         for job_id, job in (wf.get("jobs") or {}).items():
             where = f"{name}:{job_id}"
-            agg = is_aggregate(job)
             bad += [f"{where} uses job `{k}`, which kit check cannot reproduce" for k in JOB_UNSUPPORTED if k in job]
             if m := RUNNER_ONLY.search(str(job.get("runs-on", "")) + " " + " ".join(str(v) for v in (job.get("env") or {}).values())):
                 bad.append(f"{where} uses {m.group(0)!r} in its runs-on or env, which only a GitHub runner resolves")
-            if "if" in job and not agg:
-                bad.append(f"{where} has a job `if:`; kit check would run it unconditionally")
-            if not agg and _needs(job) and str(job.get("if", "")).strip() == "always()":
-                bad.append(f"{where} looks like an aggregate but is not the standard needs check; kit check cannot evaluate it")
-            bad += [f"{where} needs {n}, which is not a job in {name}" for n in _needs(job) if n not in ids]
-        cycle = _cycle({str(k): _needs(v) for k, v in (wf.get("jobs") or {}).items()})
-        if cycle:
-            bad.append(f"{name} has a dependency cycle ({' -> '.join(cycle)}), which GitHub cannot schedule")
+        bad += graph_problems(name, wf)
         for job_id, job in (wf.get("jobs") or {}).items():
             where = f"{name}:{job_id}"
             agg = is_aggregate(job)
