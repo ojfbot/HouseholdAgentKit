@@ -97,8 +97,13 @@ def run_gate(
     if bundle_diff is None:
         steps.append(Step("1_one_part", True, ["no bundle diff supplied: same bundle (code-only PR)"]))
     else:
-        ok = bool(bundle_diff.get("one_part_ok"))
-        steps.append(Step("1_one_part", ok, [] if ok else [f"experiment changes {bundle_diff.get('changed_blocks')}; one block per experiment"], bundle_diff))
+        flag = bundle_diff.get("one_part_ok")
+        ok = flag is True  # the boolean only: the string "false" is truthy
+        if flag is False:
+            why = [f"experiment changes {bundle_diff.get('changed_blocks')}; one block per experiment"]
+        else:
+            why = [f"bundle diff's one_part_ok is {flag!r}, not true or false; the one-part rule cannot be read from it"]
+        steps.append(Step("1_one_part", ok, [] if ok else why, bundle_diff))
 
     # 2 ---------------------------------------------------------------- zero tolerance
     reasons, det = [], {}

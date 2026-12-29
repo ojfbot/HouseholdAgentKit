@@ -70,6 +70,22 @@ def test_gate_red_on_latency_and_different_case_sets(reports):
     assert run_gate(cand, other, None, CFG, today=date(2026, 11, 24))["verdict"] == "red"
 
 
+# Broken inputs the gate once called green (#55). Each test has the broken setup and a working one next to it.
+TODAY = date(2026, 11, 24)
+
+
+@pytest.mark.parametrize("flag", ["false", "true", 1])
+def test_gate_red_when_one_part_ok_is_not_the_boolean_true(reports, flag):
+    cand, base = reports
+    diff = {"kind": "experiment", "changed_blocks": ["model", "context"], "one_part_ok": flag}
+    rec = run_gate(cand, base, diff, CFG, today=TODAY)
+    step = rec["steps"]["1_one_part"]
+    assert rec["verdict"] == "red" and not step["ok"]
+    assert "one_part_ok" in step["reasons"][0] and repr(flag) in step["reasons"][0]
+    working = run_gate(cand, base, {"kind": "experiment", "changed_blocks": ["model"], "one_part_ok": True}, CFG, today=TODAY)
+    assert working["verdict"] == "green", working["reasons"]
+
+
 def test_gate_record_hash_is_stable(reports):
     cand, base = reports
     a = run_gate(cand, base, None, CFG, today=date(2026, 11, 24))
