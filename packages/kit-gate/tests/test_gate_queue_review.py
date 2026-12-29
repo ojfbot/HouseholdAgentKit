@@ -116,6 +116,27 @@ def test_gate_red_on_a_latency_that_is_not_a_duration(reports, p95):
     assert run_gate(cand, base, None, CFG, today=TODAY)["verdict"] == "green"
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize("side", ["candidate", "baseline"])
+def test_gate_red_on_a_non_finite_per_case_value(reports, side, value):
+    cand, base = reports
+    bad = copy.deepcopy(cand)
+    case_id = sorted(bad["per_case"]["pass_k"])[0]
+    bad["per_case"]["pass_k"][case_id] = value
+    rec = run_gate(bad, base, None, CFG, today=TODAY) if side == "candidate" else run_gate(cand, bad, None, CFG, today=TODAY)
+    step = rec["steps"]["3_rate_metrics"]
+    assert rec["verdict"] == "red" and not step["ok"]
+    assert any("pass_k" in r for r in step["reasons"]), step["reasons"]
+
+
+def test_gate_red_on_a_non_finite_zero_tolerance_value(reports):
+    cand, base = reports
+    bad = copy.deepcopy(cand)
+    bad["metrics"]["locks"]["value"] = float("nan")
+    rec = run_gate(bad, base, None, CFG, today=TODAY)
+    assert rec["verdict"] == "red" and not rec["steps"]["2_zero_tolerance"]["ok"]
+
+
 def test_gate_record_hash_is_stable(reports):
     cand, base = reports
     a = run_gate(cand, base, None, CFG, today=date(2026, 11, 24))

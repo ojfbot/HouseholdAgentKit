@@ -147,6 +147,10 @@ def run_gate(
                         f"{name}: case ids differ (only in baseline: {gone}; only in candidate: {extra}); the paired comparison needs identical cases"
                     )
                     continue
+                odd = sorted({k for pc in (cpc, bpc) for k, v in pc.items() if not math.isfinite(v)})
+                if odd:  # one NaN or infinity makes the lower bound NaN, and NaN < the floor is false
+                    reasons.append(f"{name}: per-case value is not finite for {odd}")
+                    continue
                 if direction == "lower":
                     cpc, bpc = {k: -v for k, v in cpc.items()}, {k: -v for k, v in bpc.items()}
                 lo, n = paired_bootstrap_lower(cpc, bpc, cfg.resamples, cfg.seed)
