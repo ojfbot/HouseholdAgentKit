@@ -360,6 +360,23 @@ def _job_needs(job: dict) -> list[str]:
     return [needs] if isinstance(needs, str) else [str(n) for n in needs]
 
 
+def _reported_through(jobs: dict, aggregate: str) -> set[str]:
+    """The jobs whose failure makes an aggregate red: its needs, and what they wait for.
+
+    The aggregate demands `success` of each need. A need with no `if:` is skipped, not run, when a job it needs
+    fails, so the aggregate reports that job too. A need with an `if:` may run and pass anyway: the chain stops there.
+    """
+    seen: set[str] = set()
+    todo = [aggregate]
+    while todo:
+        for need in _job_needs(jobs.get(todo.pop()) or {}):
+            if need not in seen:
+                seen.add(need)
+                if "if" not in (jobs.get(need) or {}):
+                    todo.append(need)
+    return seen
+
+
 def required_checks_exist(root: Path) -> Result:
     ruleset = json.loads((root / ".github/rulesets/main.json").read_text())
     want = [c["context"] for r in ruleset["rules"] if r["type"] == "required_status_checks" for c in r["parameters"]["required_status_checks"]]
@@ -372,21 +389,27 @@ def required_checks_exist(root: Path) -> Result:
     if missing:
         return Result(False, f"the ruleset requires checks no workflow produces (merges would block forever): {', '.join(missing)}")
     problems = []
-    covered: dict[str, set[str]] = {}  # workflow -> jobs whose failure a required check reports
-    for c in want:
-        wf_name, job_id = emitted[c]
-        job = (workflows[wf_name].get("jobs") or {})[job_id]
-        needs = _job_needs(job)
-        covered.setdefault(wf_name, set()).update({job_id, *needs})
-        # A required job that needs others is skipped, not failed, when one of them fails, unless it is an
-        # aggregate: `if: always()` and one step that fails unless every need succeeded (kit check's definition).
-        if needs and not check_mod.is_aggregate(job):
-            problems.append(f"`{c}` ({wf_name}) needs {', '.join(needs)} but is not an aggregate, so a failure there leaves it skipped, not red")
-    # Every job in a workflow that has a required check must be required itself or reported by a required aggregate.
-    for wf_name, jobs_seen in covered.items():
-        loose = sorted(set(workflows[wf_name].get("jobs") or {}) - jobs_seen)
-        if loose:
-            problems.append(f"{wf_name}: no required check fails when these fail: {', '.join(loose)}")
+    for wf_name in sorted({emitted[c][0] for c in want}):
+        jobs = workflows[wf_name].get("jobs") or {}
+        required = {emitted[c][1] for c in want if emitted[c][0] == wf_name}
+        # A required job reports itself. A required aggregate (`if: always()` and one step that fails unless every
+        # need succeeded: kit check's definition) also reports what it needs. Any other required job reports nothing
+        # it needs: when a need fails it is skipped, and GitHub counts a skipped required check as passed.
+        covered = set(required)
+        for job_id in required:
+            if check_mod.is_aggregate(jobs[job_id]):
+                covered |= _reported_through(jobs, job_id)
+        loose = sorted(set(jobs) - covered)
+        if not loose:
+            continue
+        why = sorted(
+            f"`{job_id}` needs {need} but is not an aggregate, so a failure there leaves it skipped, which GitHub counts as passed"
+            for job_id in required
+            if not check_mod.is_aggregate(jobs[job_id])
+            for need in _job_needs(jobs[job_id])
+            if need in loose
+        )
+        problems.append(f"{wf_name}: no required check fails when these fail: {', '.join(loose)}" + (f" ({'; '.join(why)})" if why else ""))
     if problems:
         return Result(False, "; ".join(problems))
     return Result(
@@ -522,7 +545,14 @@ def python_pin(root: Path, running: str | None = None) -> Result:
 IMPORT_PROBE = """
 import importlib, importlib.metadata as md, json, sys
 workspace = json.loads(sys.argv[1])  # [[module, attribute or null], ...]: what the workspace's own code imports
+declared = json.loads(sys.argv[2])  # the packages the workspace members declare: each ships with an __init__.py
 unimportable, missing = [], []
+for name in declared:
+    try:
+        if getattr(importlib.import_module(name), "__file__", None) is None:
+            unimportable.append(f"{name} (its __init__.py is gone: it imports as an empty namespace)")
+    except Exception:
+        pass  # reported below, with every other top-level module
 for name in sorted(n for n in md.packages_distributions() if not n.startswith("_")):
     try:
         importlib.import_module(name)
@@ -549,6 +579,31 @@ print(json.dumps({"unimportable": unimportable, "missing": missing}))
 """
 
 
+def _workspace_packages(root: Path) -> dict[str, Path]:
+    """Import name -> source directory of every package the workspace members declare.
+
+    Read from each member's pyproject.toml (setuptools `packages.find`), not from the `__init__.py` files on disk, so
+    a package is still known when its initializer, or its whole directory, is gone. A member that names no package
+    is read from the directories under its source root.
+    """
+    out: dict[str, Path] = {}
+    for member in _members(root):
+        for home in sorted(root.glob(member)):
+            try:
+                project = tomllib.loads((home / "pyproject.toml").read_text())
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            packages = project.get("tool", {}).get("setuptools", {}).get("packages", {})
+            find = packages.get("find", {}) if isinstance(packages, dict) else {}
+            wheres = [home / w for w in find.get("where") or (["src"] if (home / "src").is_dir() else ["."])]
+            names = {str(pattern).rstrip("*").rstrip(".").split(".")[0] for pattern in find.get("include") or []} - {""}
+            if not names:
+                names = {d.name for w in wheres if w.is_dir() for d in w.iterdir() if d.is_dir() and d.name.isidentifier() and any(d.rglob("*.py"))}
+            for name in sorted(names):
+                out[name] = next((w / name for w in wheres if (w / name).is_dir()), wheres[0] / name)
+    return out
+
+
 def _workspace_imports(root: Path) -> list[tuple[str, str | None]]:
     """Every import of a workspace package by the workspace's own source, as (module, name or None).
 
@@ -557,14 +612,10 @@ def _workspace_imports(root: Path) -> list[tuple[str, str | None]]:
     """
     import ast
 
-    packages: dict[str, Path] = {}  # import name -> its directory
-    for member in _members(root):
-        base = root / member / "src" if (root / member / "src").is_dir() else root / member
-        for init in base.glob("*/__init__.py"):
-            packages[init.parent.name] = init.parent
+    packages = _workspace_packages(root)
     found: set[tuple[str, str | None]] = set()
     for top, pkg_dir in packages.items():
-        for py in pkg_dir.rglob("*.py"):
+        for py in pkg_dir.rglob("*.py") if pkg_dir.is_dir() else ():
             if "__pycache__" in py.parts:
                 continue
             here = ".".join([top, *py.relative_to(pkg_dir).with_suffix("").parts]).removesuffix(".__init__")
@@ -598,15 +649,18 @@ def sync_frozen(root: Path) -> Result:
     python = root / ".venv/bin/python"
     if not python.exists():
         return Result(False, "environment has no interpreter at .venv/bin/python: run `uv sync --frozen`")
-    targets = json.dumps(_workspace_imports(root))
-    probe = subprocess.run([str(python), "-I", "-c", IMPORT_PROBE, targets], cwd=root, capture_output=True, text=True)
+    targets, declared = json.dumps(_workspace_imports(root)), sorted(_workspace_packages(root))
+    probe = subprocess.run([str(python), "-I", "-c", IMPORT_PROBE, targets, json.dumps(declared)], cwd=root, capture_output=True, text=True)
     if probe.returncode != 0:
         return Result(False, f"the environment's interpreter could not run the import probe: {probe.stderr.strip()[-160:]}")
     report = json.loads(probe.stdout)
     if report["unimportable"] or report["missing"]:
         shown = [*report["unimportable"][:3], *(f"missing file {m}" for m in report["missing"][:2])]
         return Result(False, "environment matches uv.lock on paper but is damaged (run `uv sync --frozen --reinstall`): " + "; ".join(shown))
-    return Result(True, f"environment matches uv.lock; every installed module and the {len(json.loads(targets))} workspace imports resolve")
+    return Result(
+        True,
+        f"environment matches uv.lock; every installed module, the {len(declared)} workspace packages and the {len(json.loads(targets))} workspace imports resolve",
+    )
 
 
 def hello_world_smoke(root: Path, hook: object | None = None) -> Result:
@@ -962,6 +1016,14 @@ def _delete(rel: str) -> Callable[[Path], None]:
     return lambda root: (root / rel).unlink()
 
 
+def _delete_all(*rels: str) -> Callable[[Path], None]:
+    def go(root: Path) -> None:
+        for rel in rels:
+            (root / rel).unlink()
+
+    return go
+
+
 def _append(rel: str, text: str) -> Callable[[Path], None]:
     def go(root: Path) -> None:
         with (root / rel).open("a") as fh:
@@ -1272,6 +1334,12 @@ CHECKS: list[Check] = [
             Proof("the environment was never synced", lambda root: shutil.rmtree(root / ".venv")),
             Proof("the lock moved on after the last sync (a member's version bumped and re-locked)", _relock_bumped("packages/kit-gate/pyproject.toml")),
             Proof("a workspace module the kit commands import is deleted after the sync", _delete("packages/kit-gate/src/kit_gate/digest.py")),
+            Proof(
+                "a workspace package loses its initializer and a module the kit commands import",
+                _delete_all("packages/kit-gate/src/kit_gate/__init__.py", "packages/kit-gate/src/kit_gate/digest.py"),
+            ),
+            Proof("a workspace package loses its initializer alone", _delete("packages/kit-gate/src/kit_gate/__init__.py")),
+            Proof("a workspace package's whole source directory is deleted", lambda root: shutil.rmtree(root / "packages/kit-gate/src/kit_gate")),
             Proof("an installed package's files are removed and its metadata left", _remove_installed("yaml")),
             Proof(
                 "never synced, with UV_PROJECT pointing the check at a synced project",

@@ -72,3 +72,83 @@ def test_an_ipv6_only_listener_does_not_make_an_ipv4_port_busy(tmp_path: Path) -
         held.listen()
         res = doctor.ports_free(tmp_path)
     assert res.ok, res.detail
+
+
+AGGREGATE = {"if": "always()", "runs-on": "ubuntu-24.04", "steps": [AGGREGATE_STEP]}
+PLAIN = {"runs-on": "ubuntu-24.04"}
+
+
+def test_required_jobs_may_depend_on_each_other(tmp_path: Path) -> None:
+    """Second review: `tests` needs `lint`, both required. A red lint blocks through its own check, so this is safe."""
+    res = doctor.required_checks_exist(_repo(tmp_path, ["lint", "tests"], {"lint": PLAIN, "tests": {**PLAIN, "needs": ["lint"]}}))
+    assert res.ok, res.detail
+
+
+def test_a_required_job_does_not_cover_what_it_needs(tmp_path: Path) -> None:
+    """`lint` needs `setup`; when setup fails, lint and tests are skipped, which GitHub counts as passed. Nothing is red."""
+    jobs = {"setup": PLAIN, "lint": {**PLAIN, "needs": ["setup"]}, "tests": {**PLAIN, "needs": ["lint"]}}
+    res = doctor.required_checks_exist(_repo(tmp_path, ["lint", "tests"], jobs))
+    assert not res.ok and "setup" in res.detail and "skipped" in res.detail
+
+
+def test_an_aggregate_covers_what_its_needs_wait_for(tmp_path: Path) -> None:
+    """`ci` reports `tests`; `tests` needs `build` and has no `if:`, so a red build leaves tests skipped and `ci` red."""
+    jobs = {"build": PLAIN, "tests": {**PLAIN, "needs": ["build"]}, "ci": {**AGGREGATE, "needs": ["tests"]}}
+    res = doctor.required_checks_exist(_repo(tmp_path, ["ci"], jobs))
+    assert res.ok, res.detail
+
+
+def test_an_aggregate_does_not_cover_past_a_job_that_runs_anyway(tmp_path: Path) -> None:
+    """`tests` has `if: always()`: it runs and can pass after a red build, so `ci` is green and nothing reports build."""
+    jobs = {"build": PLAIN, "tests": {**PLAIN, "if": "always()", "needs": ["build"]}, "ci": {**AGGREGATE, "needs": ["tests"]}}
+    res = doctor.required_checks_exist(_repo(tmp_path, ["ci"], jobs))
+    assert not res.ok and "build" in res.detail
+
+
+def _workspace(tmp_path: Path) -> Path:
+    """Two members: `pkg_b` imports from `pkg_a`, each declared to setuptools by name."""
+    (tmp_path / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["a", "b"]\n')
+    for member, pkg in (("a", "pkg_a"), ("b", "pkg_b")):
+        (tmp_path / member / "src" / pkg).mkdir(parents=True)
+        (tmp_path / member / "pyproject.toml").write_text(
+            f'[project]\nname = "{member}-dist"\nversion = "0"\n[tool.setuptools.packages.find]\nwhere = ["src"]\ninclude = ["{pkg}*"]\n'
+        )
+    (tmp_path / "a/src/pkg_a/__init__.py").write_text("")
+    (tmp_path / "a/src/pkg_a/mod.py").write_text("def f(): ...\n")
+    (tmp_path / "a/src/pkg_a/other.py").write_text("")
+    (tmp_path / "b/src/pkg_b/__init__.py").write_text("def go():\n    from pkg_a.mod import f\n    return f\n")
+    return tmp_path
+
+
+def test_workspace_imports_are_found_on_a_whole_workspace(tmp_path: Path) -> None:
+    assert ("pkg_a.mod", "f") in doctor._workspace_imports(_workspace(tmp_path))
+
+
+def test_a_package_that_lost_its_initializer_is_still_a_workspace_package(tmp_path: Path) -> None:
+    """Second review: with `__init__.py` and the module both gone, the import of that module must still be a target."""
+    root = _workspace(tmp_path)
+    (root / "a/src/pkg_a/__init__.py").unlink()
+    (root / "a/src/pkg_a/mod.py").unlink()
+    assert ("pkg_a.mod", "f") in doctor._workspace_imports(root)
+
+
+def test_a_package_whose_directory_is_gone_is_still_a_workspace_package(tmp_path: Path) -> None:
+    import shutil
+
+    root = _workspace(tmp_path)
+    shutil.rmtree(root / "a/src/pkg_a")
+    assert ("pkg_a.mod", "f") in doctor._workspace_imports(root)
+
+
+def test_every_declared_workspace_package_is_named(tmp_path: Path) -> None:
+    """Each member's package is known from its pyproject.toml, with or without files on disk."""
+    import shutil
+
+    root = _workspace(tmp_path)
+    shutil.rmtree(root / "a/src/pkg_a")
+    assert doctor._workspace_packages(root).keys() >= {"pkg_a", "pkg_b"}
+
+
+def test_the_real_workspace_names_all_its_packages() -> None:
+    want = {"kit_cli", "kit_contracts", "mock_gateway", "kit_verifier", "kit_eval", "kit_gate", "card_writer", "discovery_engine"}
+    assert set(doctor._workspace_packages(doctor.ROOT)) == want
