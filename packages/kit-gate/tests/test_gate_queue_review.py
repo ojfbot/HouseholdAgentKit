@@ -139,6 +139,28 @@ def test_gate_red_on_a_non_finite_zero_tolerance_value(reports):
     assert rec["verdict"] == "red" and not rec["steps"]["2_zero_tolerance"]["ok"]
 
 
+@pytest.mark.parametrize(
+    ("line", "broken"),
+    [
+        ("latency.hello_world_total_s.p95: 180", "latency.hello_world_total_s.p95: .nan"),
+        ("latency.hello_world_total_s.p95: 180", "latency.hello_world_total_s.p95: .inf"),
+        ("fail_if_lower_bound_below: -0.01", "fail_if_lower_bound_below: .nan"),
+        ("fail_if_lower_bound_below: -0.01", "fail_if_lower_bound_below: -.inf"),
+        ("resamples: 2000", "resamples: 0"),
+    ],
+    ids=["nan-budget", "inf-budget", "nan-floor", "-inf-floor", "no-resamples"],
+)
+def test_gate_config_whose_numbers_cannot_gate_is_refused(tmp_path, line, broken):
+    text = (ROOT / "bundles" / "gate-config.yaml").read_text()
+    assert line in text
+    path = tmp_path / "gate-config.yaml"
+    path.write_text(text.replace(line, broken))
+    with pytest.raises(ValueError, match="gate config"):  # with such a number, every comparison against it passes
+        GateConfig.load(path)
+    path.write_text(text)
+    assert GateConfig.load(path) == CFG
+
+
 def test_gate_record_hash_is_stable(reports):
     cand, base = reports
     a = run_gate(cand, base, None, CFG, today=date(2026, 11, 24))

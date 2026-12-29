@@ -50,7 +50,7 @@ class GateConfig:
         text = Path(path).read_text()
         d = yaml.safe_load(text)
         g = d["gate"]
-        return cls(
+        cfg = cls(
             zero_tolerance={k: float(v["eq"]) for k, v in g["zero_tolerance"].items()},
             rate_metrics=dict(g["rate_metrics"]),
             resamples=int(g["bootstrap"]["resamples"]),
@@ -60,6 +60,15 @@ class GateConfig:
             waivers=list(g.get("waivers", [])),
             raw_sha=sha256_hex(text),
         )
+        # A comparison with NaN or an infinity is never true, and zero resamples give a lower bound of 0: each passes everything.
+        bad = [f"latency_p95_s.{k}: {v!r}" for k, v in cfg.latency_budgets.items() if not math.isfinite(v)]
+        if not math.isfinite(cfg.min_lower_bound):
+            bad.append(f"bootstrap.fail_if_lower_bound_below: {cfg.min_lower_bound!r}")
+        if cfg.resamples < 1:
+            bad.append(f"bootstrap.resamples: {cfg.resamples}")
+        if bad:
+            raise ValueError(f"gate config {path}: cannot gate on {'; '.join(bad)}")
+        return cfg
 
 
 @dataclass
