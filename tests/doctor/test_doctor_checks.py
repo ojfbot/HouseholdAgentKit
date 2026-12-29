@@ -233,17 +233,71 @@ def test_a_candidate_variable_that_selects_nothing_readable_is_red(value: str, m
     assert "KIT_GATE_CANDIDATE" in verdict.detail and "stand-in" not in verdict.detail
 
 
+def _kit_gate_exit(candidate: str, baseline: str | None, diff: str | None, out: Path) -> int:
+    """What the `kit gate` command itself does with these files: its exit code, or 1 where it crashes."""
+    import argparse
+
+    from kit_cli.__main__ import cmd_gate
+
+    args = argparse.Namespace(
+        candidate=candidate, baseline=baseline, diff=diff, config=str(doctor.ROOT / "bundles/gate-config.yaml"), today="2026-11-26", out=str(out)
+    )
+    try:
+        return cmd_gate(args)
+    except Exception:
+        return 1
+
+
+GATE_FILES = {
+    "the reference report": None,  # filled in by the test
+    "null": "null",
+    "empty object": "{}",
+    "list": "[]",
+    "string": '"x"',
+    "number": "0",
+    "true": "true",
+    "not json": "{",
+    "empty file": "",
+}
+
+
+@pytest.mark.parametrize("role", ["candidate", "baseline", "diff"])
+@pytest.mark.parametrize("content", GATE_FILES.values(), ids=GATE_FILES.keys())
+def test_doctor_and_kit_gate_give_one_verdict_on_the_same_files(
+    role: str, content: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Third review: doctor must not be stricter or looser than the command it speaks for, whatever a file holds."""
+    report = json.dumps(_reference_report())
+    paths = {"candidate": tmp_path / "candidate.json", "baseline": None, "diff": None}
+    paths["candidate"].write_text(report)
+    paths[role] = tmp_path / f"{role}.json"
+    paths[role].write_text(report if content is None else content)
+    for name, path in paths.items():
+        if path is not None:
+            monkeypatch.setenv(f"KIT_GATE_{name.upper()}", str(path))
+        else:
+            monkeypatch.delenv(f"KIT_GATE_{name.upper()}", raising=False)
+    waiver = next(d for d in doctor.deadlines(doctor.ROOT) if "waiver" in d.what)
+    verdict = waiver.ask(doctor.ROOT, date(2026, 11, 26))
+    command = _kit_gate_exit(str(paths["candidate"]), *(str(paths[r]) if paths[r] else None for r in ("baseline", "diff")), out=tmp_path / "out.json")
+    assert verdict.ok == (command == 0), f"doctor says {verdict.ok} ({verdict.detail}); `kit gate` exits {command}"
+    assert "stand-in" not in verdict.detail
+
+
 @pytest.mark.parametrize("var", ["KIT_GATE_BASELINE", "KIT_GATE_DIFF"])
-def test_a_selected_baseline_or_diff_that_is_not_an_object_is_red_not_dropped(var: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A `null` baseline or diff must not be judged as "no baseline, no diff": that skips the comparison it was selected for."""
+@pytest.mark.parametrize("how", ["a file holding null", "an empty value"])
+def test_a_baseline_or_diff_that_gives_nothing_is_judged_as_kit_gate_judges_it_and_named(
+    var: str, how: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`kit gate` reads these as "not given". Doctor agrees, and says on the line which input it judged without."""
     (tmp_path / "candidate.json").write_text(json.dumps(_reference_report()))
     (tmp_path / "other.json").write_text("null")
     monkeypatch.setenv("KIT_GATE_CANDIDATE", str(tmp_path / "candidate.json"))
-    monkeypatch.setenv(var, str(tmp_path / "other.json"))
+    monkeypatch.setenv(var, str(tmp_path / "other.json") if how == "a file holding null" else "")
     waiver = next(d for d in doctor.deadlines(doctor.ROOT) if "waiver" in d.what)
     verdict = waiver.ask(doctor.ROOT, date(2026, 11, 26))
-    assert not verdict.ok, verdict.detail
-    assert var in verdict.detail
+    assert verdict.ok, verdict.detail
+    assert f"{var} is set but gives nothing" in verdict.detail
 
 
 def test_a_baseline_without_a_candidate_is_red_not_the_stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

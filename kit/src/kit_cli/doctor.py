@@ -1077,35 +1077,55 @@ def _ask_engine_stage0(root: Path, day: date) -> Result:
     return Result(True, f"stage 0 accepts hello world `{res.get('status')}` ({judged})")
 
 
+GATE_VARS = ("KIT_GATE_CANDIDATE", "KIT_GATE_BASELINE", "KIT_GATE_DIFF")
+
+
 def _ask_kit_gate(root: Path, day: date) -> Result:
     """Would `kit gate` be green on that day, with the inputs it is given?
 
-    Those are the report in KIT_GATE_CANDIDATE and, if set, the baseline report and bundle diff in
-    KIT_GATE_BASELINE and KIT_GATE_DIFF, as `kit gate --candidate --baseline --diff` takes them. Without a
-    candidate, doctor judges today's reference report with no baseline and no diff, and says so.
+    Those are the files KIT_GATE_CANDIDATE, KIT_GATE_BASELINE and KIT_GATE_DIFF name, read by the loader the
+    `kit gate` command itself uses and judged by the same `run_gate`, so doctor and the command cannot differ.
+    What the command would crash on is red here. Without a candidate, doctor judges today's reference report
+    with no baseline and no diff, and says so.
     """
+    from kit_cli.__main__ import gate_inputs
     from kit_gate.gate import GateConfig, run_gate
 
-    try:
-        candidate, baseline, diff = _selected("KIT_GATE_CANDIDATE"), _selected("KIT_GATE_BASELINE"), _selected("KIT_GATE_DIFF")
-        if candidate is None and (baseline is not None or diff is not None):
-            raise ValueError("KIT_GATE_BASELINE or KIT_GATE_DIFF is set without KIT_GATE_CANDIDATE: there is no candidate to compare")
-    except ValueError as e:
-        return Result(False, f"{e}; nothing else was judged in its place")
-    if candidate is not None:
-        judged = (
-            f"judged on {os.environ['KIT_GATE_CANDIDATE']}"
-            + (", with its baseline" if baseline is not None else "")
-            + (" and bundle diff" if diff is not None else "")
-        )
-    else:
+    cand_path, base_path, diff_path = (os.environ.get(v) for v in GATE_VARS)
+    if cand_path is None:
+        if base_path is not None or diff_path is not None:
+            return Result(
+                False, "KIT_GATE_BASELINE or KIT_GATE_DIFF is set without KIT_GATE_CANDIDATE, which `kit gate` requires; nothing was judged in its place"
+            )
         from kit_eval.cases import load_cases
         from kit_eval.report import build_report, load_hook, run_hello_world
 
         cases, hook = load_cases(str(root / "data/seeds/cases")), load_hook(None)
         candidate = build_report(run_hello_world(hook, cases, k=5, seed=0), cases, bundle_id="doctor", hook_name=hook.name, k=5)  # `kit eval` defaults
+        baseline = diff = None
         judged = f"judged on {STAND_IN}'s report, no baseline, no diff; set KIT_GATE_CANDIDATE (and KIT_GATE_BASELINE, KIT_GATE_DIFF) to the real inputs"
-    record = run_gate(candidate, baseline, diff, GateConfig.load(root / "bundles/gate-config.yaml"), day)
+    else:
+        try:
+            candidate, baseline, diff = gate_inputs(cand_path, base_path, diff_path)
+        except (OSError, ValueError) as e:
+            return Result(False, f"`kit gate` cannot read its inputs ({', '.join(GATE_VARS)}): {type(e).__name__}: {e}; nothing else was judged in their place")
+        if not isinstance(candidate, dict):
+            return Result(
+                False, f"KIT_GATE_CANDIDATE={cand_path} holds JSON `{json.dumps(candidate)[:40]}`, not a report; nothing else was judged in its place"
+            )
+        # A baseline or diff that is set but gives nothing (an empty value, a file holding `null`) is "not given"
+        # to `kit gate`. Doctor judges as the command does and says which input was dropped.
+        dropped = [v for v, path, got in ((GATE_VARS[1], base_path, baseline), (GATE_VARS[2], diff_path, diff)) if path is not None and got is None]
+        judged = (
+            f"judged on {cand_path}"
+            + (", with its baseline" if baseline is not None else "")
+            + (" and bundle diff" if diff is not None else "")
+            + "".join(f"; {v} is set but gives nothing, so `kit gate` judges without it" for v in dropped)
+        )
+    try:
+        record = run_gate(candidate, baseline, diff, GateConfig.load(root / "bundles/gate-config.yaml"), day)
+    except Exception as e:
+        return Result(False, f"`kit gate` cannot judge these inputs ({type(e).__name__}: {e}) ({judged})")
     if record["verdict"] == "green":
         return Result(True, f"`kit gate` is green ({judged})")
     return Result(False, "`kit gate` is red: " + "; ".join(record["reasons"]) + f" ({judged})")

@@ -89,12 +89,22 @@ def cmd_bundle(a: argparse.Namespace) -> int:
     return 0 if d["one_part_ok"] else 1
 
 
+def gate_inputs(candidate: str, baseline: str | None, diff: str | None) -> tuple[Any, Any, Any]:
+    """The three inputs `kit gate` judges, read one way for the command and for `kit doctor`, so the two cannot differ.
+
+    A baseline or diff that is not named, or named by an empty string, is not given. Neither is one whose file
+    holds JSON `null`.
+    """
+    cand = json.loads(Path(candidate).read_text())
+    base = json.loads(Path(baseline).read_text()) if baseline else None
+    dif = json.loads(Path(diff).read_text()) if diff else None
+    return cand, base, dif
+
+
 def cmd_gate(a: argparse.Namespace) -> int:
     from kit_gate.gate import GateConfig, run_gate
 
-    cand = json.loads(Path(a.candidate).read_text())
-    base = json.loads(Path(a.baseline).read_text()) if a.baseline else None
-    diff = json.loads(Path(a.diff).read_text()) if a.diff else None
+    cand, base, diff = gate_inputs(a.candidate, a.baseline, a.diff)
     rec = run_gate(cand, base, diff, GateConfig.load(a.config), today=date.fromisoformat(a.today) if a.today else None)
     _write(rec, a.out)
     print(f"kit gate: {rec['verdict'].upper()}" + ("" if rec["verdict"] == "green" else f" — {rec['reasons']}"), file=sys.stderr)
