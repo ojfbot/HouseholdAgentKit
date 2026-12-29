@@ -1,13 +1,18 @@
 """`kit gate`: deterministic, machine-decided (eval-gates-v0 `gate`, policy owned by Fork D).
 
 Steps:
-  1 one_part      refuse if the bundle diff changes > 1 block (unless kind: release)
+  1 one_part      refuse if the bundle diff changes > 1 block (unless kind: release); the diff's
+                   one_part_ok must be the boolean true
   2 zero_tolerance hard_constraints_carried == 1, locks == 0, unverified_numbers == 0,
                    unlabeled_synthetic_numbers == 0, parity_floors == 0 cells below floor
   3 rate_metrics  paired bootstrap on identical cases, 2000 resamples; fail if the lower 95%
-                   bound of (candidate - baseline) < -0.01 on any rate metric
-  4 latency       fail if any gated p95 exceeds its budget
+                   bound of (candidate - baseline) < -0.01 on any rate metric, if the case ids of a
+                   metric given for every case differ, or if a per-case value is not finite
+  4 latency       fail if any gated p95 exceeds its budget or is not a duration (NaN, infinite, negative)
   5 record        gate record (inputs, report hashes, verdict) for the PR and LangSmith kit-eval
+
+Inputs that cannot be judged are RED, never skipped (#55): a comparison with NaN is false, a non-empty
+string is truthy, and a bootstrap over the cases both sides share hides a case one side left out.
 
 Missing metric policy (IQ proposal, queued as Q-I-2): a missing zero-tolerance metric is RED
 unless gate-config lists a waiver with an owner and an expiry date; an expired waiver is RED.
