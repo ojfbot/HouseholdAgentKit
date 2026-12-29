@@ -72,6 +72,7 @@ def test_gate_red_on_latency_and_different_case_sets(reports):
 
 # Broken inputs the gate once called green (#55). Each test has the broken setup and a working one next to it.
 TODAY = date(2026, 11, 24)
+P95 = "latency.hello_world_total_s.p95"
 
 
 @pytest.mark.parametrize("flag", ["false", "true", 1])
@@ -101,6 +102,18 @@ def test_gate_red_when_pass_k_case_ids_differ(reports):
         assert rec["verdict"] == "red" and not step["ok"]
         assert any("pass_k" in r and "case ids differ" in r and dropped in r for r in step["reasons"]), step["reasons"]
         assert "pass_k" not in step["details"]  # nothing was bootstrapped on the cases that were left
+
+
+@pytest.mark.parametrize("p95", [float("nan"), float("-inf"), float("inf"), -1.0, True], ids=["nan", "-inf", "inf", "negative", "bool"])
+def test_gate_red_on_a_latency_that_is_not_a_duration(reports, p95):
+    cand, base = reports
+    bad = copy.deepcopy(cand)
+    bad["latency"]["hello_world_total_s"]["p95"] = p95
+    rec = run_gate(bad, base, None, CFG, today=TODAY)
+    step = rec["steps"]["4_latency"]
+    assert rec["verdict"] == "red" and not step["ok"]
+    assert P95 in step["reasons"][0]
+    assert run_gate(cand, base, None, CFG, today=TODAY)["verdict"] == "green"
 
 
 def test_gate_record_hash_is_stable(reports):

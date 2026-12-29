@@ -16,6 +16,7 @@ Green always lists the waivers it relied on, so "green" is never silent about a 
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -82,7 +83,7 @@ def _dig(report: dict[str, Any], dotted: str) -> float | None:
         if not isinstance(cur, dict) or part not in cur:
             return None
         cur = cur[part]
-    return float(cur) if isinstance(cur, (int, float)) else None
+    return float(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else None  # JSON true is not 1 second
 
 
 def run_gate(
@@ -165,6 +166,10 @@ def run_gate(
                 det[path] = "waived"
                 continue
             reasons.append(f"{path}: missing")
+            continue
+        if not math.isfinite(v) or v < 0:  # NaN > budget is false, so NaN would pass the comparison below
+            det[path] = v if math.isfinite(v) else repr(v)  # keep the record valid JSON
+            reasons.append(f"{path}: {v!r} is not a duration")
             continue
         det[path] = v
         if v > budget:
