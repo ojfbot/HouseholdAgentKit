@@ -1028,6 +1028,26 @@ class Deadline:
 STAND_IN = "today's reference hello world (iq-reference-tier-none, the stand-in)"
 
 
+def _selected(var: str) -> dict | None:
+    """The JSON object in the file a variable selects. None only when the variable is not set.
+
+    A variable that is set has selected a file. An empty value, a file that cannot be read and JSON that is not an
+    object are errors: the caller reads red on them and never judges a stand-in in the file's place.
+    """
+    if var not in os.environ:
+        return None
+    path = os.environ[var]
+    if not path:
+        raise ValueError(f"{var} is set but empty: unset it or point it at a file")
+    try:
+        got = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{var}={path} cannot be read as JSON ({type(e).__name__}: {e})") from e
+    if not isinstance(got, dict):
+        raise ValueError(f"{var}={path} holds JSON `{json.dumps(got)[:40]}`, not an object")
+    return got
+
+
 def _ask_engine_stage0(root: Path, day: date) -> Result:
     """Would `discovery_engine run` get past stage 0 on that day, given the hello-world result it will be given?
 
@@ -1037,11 +1057,14 @@ def _ask_engine_stage0(root: Path, day: date) -> Result:
     from discovery_engine import pipeline
     from kit_eval import hello_world
 
-    given = os.environ.get("KIT_HELLO_WORLD_RESULT")
+    try:
+        res = _selected("KIT_HELLO_WORLD_RESULT")
+    except ValueError as e:
+        return Result(False, f"{e}; nothing else was judged in its place")
     with tempfile.TemporaryDirectory() as tmp:
-        if given:
+        if res is not None:
+            given = os.environ["KIT_HELLO_WORLD_RESULT"]
             result_file, judged = Path(given), f"judged on {given}"
-            res = json.loads(result_file.read_text())
         else:
             res = hello_world.run("full", "doctor", cases_dir=root / "data/seeds/cases")
             result_file, judged = Path(tmp) / "hello-world.json", f"judged on {STAND_IN}; set KIT_HELLO_WORLD_RESULT to the result the engine run is given"
@@ -1063,13 +1086,18 @@ def _ask_kit_gate(root: Path, day: date) -> Result:
     """
     from kit_gate.gate import GateConfig, run_gate
 
-    def load(var: str) -> dict | None:
-        path = os.environ.get(var)
-        return json.loads(Path(path).read_text()) if path else None
-
-    candidate, baseline, diff = load("KIT_GATE_CANDIDATE"), load("KIT_GATE_BASELINE"), load("KIT_GATE_DIFF")
+    try:
+        candidate, baseline, diff = _selected("KIT_GATE_CANDIDATE"), _selected("KIT_GATE_BASELINE"), _selected("KIT_GATE_DIFF")
+        if candidate is None and (baseline is not None or diff is not None):
+            raise ValueError("KIT_GATE_BASELINE or KIT_GATE_DIFF is set without KIT_GATE_CANDIDATE: there is no candidate to compare")
+    except ValueError as e:
+        return Result(False, f"{e}; nothing else was judged in its place")
     if candidate is not None:
-        judged = f"judged on {os.environ['KIT_GATE_CANDIDATE']}" + (", with its baseline" if baseline else "") + (" and bundle diff" if diff else "")
+        judged = (
+            f"judged on {os.environ['KIT_GATE_CANDIDATE']}"
+            + (", with its baseline" if baseline is not None else "")
+            + (" and bundle diff" if diff is not None else "")
+        )
     else:
         from kit_eval.cases import load_cases
         from kit_eval.report import build_report, load_hook, run_hello_world

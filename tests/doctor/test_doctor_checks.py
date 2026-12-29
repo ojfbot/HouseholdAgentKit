@@ -201,3 +201,76 @@ def test_a_gate_already_red_before_its_date_reads_red_now(tmp_path: Path, monkey
     doctor.run(upto=0, today=date(2026, 11, 26))
     line = _date_lines(capsys.readouterr().out)["2026-11-28"]
     assert "RED" in line and "already" in line and "in 2 d" not in line
+
+
+SELECTED_BUT_UNUSABLE = {
+    "null": "null",
+    "list": "[]",
+    "string": '"candidate"',
+    "number": "7",
+    "not json": "{",
+    "empty file": "",
+}
+
+
+@pytest.mark.parametrize("content", SELECTED_BUT_UNUSABLE.values(), ids=SELECTED_BUT_UNUSABLE.keys())
+def test_a_selected_candidate_that_is_not_a_report_is_red_never_the_stand_in(content: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the waiver holds, the stand-in passes `kit gate`. A selected file that holds no report must not borrow that pass."""
+    (tmp_path / "candidate.json").write_text(content)
+    monkeypatch.setenv("KIT_GATE_CANDIDATE", str(tmp_path / "candidate.json"))
+    waiver = next(d for d in doctor.deadlines(doctor.ROOT) if "waiver" in d.what)
+    verdict = waiver.ask(doctor.ROOT, date(2026, 11, 26))
+    assert not verdict.ok, verdict.detail
+    assert "KIT_GATE_CANDIDATE" in verdict.detail and "stand-in" not in verdict.detail
+
+
+@pytest.mark.parametrize("value", ["", "does-not-exist.json"], ids=["set but empty", "names no file"])
+def test_a_candidate_variable_that_selects_nothing_readable_is_red(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KIT_GATE_CANDIDATE", value)
+    waiver = next(d for d in doctor.deadlines(doctor.ROOT) if "waiver" in d.what)
+    verdict = waiver.ask(doctor.ROOT, date(2026, 11, 26))
+    assert not verdict.ok, verdict.detail
+    assert "KIT_GATE_CANDIDATE" in verdict.detail and "stand-in" not in verdict.detail
+
+
+@pytest.mark.parametrize("var", ["KIT_GATE_BASELINE", "KIT_GATE_DIFF"])
+def test_a_selected_baseline_or_diff_that_is_not_an_object_is_red_not_dropped(var: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `null` baseline or diff must not be judged as "no baseline, no diff": that skips the comparison it was selected for."""
+    (tmp_path / "candidate.json").write_text(json.dumps(_reference_report()))
+    (tmp_path / "other.json").write_text("null")
+    monkeypatch.setenv("KIT_GATE_CANDIDATE", str(tmp_path / "candidate.json"))
+    monkeypatch.setenv(var, str(tmp_path / "other.json"))
+    waiver = next(d for d in doctor.deadlines(doctor.ROOT) if "waiver" in d.what)
+    verdict = waiver.ask(doctor.ROOT, date(2026, 11, 26))
+    assert not verdict.ok, verdict.detail
+    assert var in verdict.detail
+
+
+def test_a_baseline_without_a_candidate_is_red_not_the_stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A baseline or diff with no candidate selects a comparison doctor cannot make; the stand-in must not answer for it."""
+    (tmp_path / "baseline.json").write_text(json.dumps(_reference_report()))
+    monkeypatch.delenv("KIT_GATE_CANDIDATE", raising=False)
+    monkeypatch.setenv("KIT_GATE_BASELINE", str(tmp_path / "baseline.json"))
+    waiver = next(d for d in doctor.deadlines(doctor.ROOT) if "waiver" in d.what)
+    verdict = waiver.ask(doctor.ROOT, date(2026, 11, 26))
+    assert not verdict.ok, verdict.detail
+    assert "KIT_GATE_CANDIDATE" in verdict.detail
+
+
+@pytest.mark.parametrize("content", ["null", "[]", "{"], ids=["null", "list", "not json"])
+def test_a_selected_hello_world_result_that_is_not_a_result_is_red_never_the_stand_in(content: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "hw.json").write_text(content)
+    monkeypatch.setenv("KIT_HELLO_WORLD_RESULT", str(tmp_path / "hw.json"))
+    engine = next(d for d in doctor.deadlines(doctor.ROOT) if "stage 0" in d.what)
+    verdict = engine.ask(doctor.ROOT, date(2026, 11, 24))
+    assert not verdict.ok, verdict.detail
+    assert "KIT_HELLO_WORLD_RESULT" in verdict.detail and "stand-in" not in verdict.detail
+
+
+def test_a_hello_world_variable_set_but_empty_is_red_never_the_stand_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before its date the stand-in gets past stage 0, so an empty selection must not fall back to it."""
+    monkeypatch.setenv("KIT_HELLO_WORLD_RESULT", "")
+    engine = next(d for d in doctor.deadlines(doctor.ROOT) if "stage 0" in d.what)
+    verdict = engine.ask(doctor.ROOT, date(2026, 11, 24))
+    assert not verdict.ok, verdict.detail
+    assert "KIT_HELLO_WORLD_RESULT" in verdict.detail and "stand-in" not in verdict.detail
