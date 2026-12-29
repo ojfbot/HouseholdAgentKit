@@ -86,6 +86,23 @@ def test_gate_red_when_one_part_ok_is_not_the_boolean_true(reports, flag):
     assert working["verdict"] == "green", working["reasons"]
 
 
+def test_gate_red_when_pass_k_case_ids_differ(reports):
+    cand, base = reports
+    dropped = sorted(cand["per_case"]["pass_k"])[0]
+    failing = copy.deepcopy(cand)
+    failing["per_case"]["pass_k"][dropped] = 0.0
+    assert run_gate(failing, base, None, CFG, today=TODAY)["verdict"] == "red"  # the regression, while the case is reported
+    partial = copy.deepcopy(failing)
+    del partial["per_case"]["pass_k"][dropped]
+    assert partial["case_set_sha"] == base["case_set_sha"]  # the hash does not show the missing case
+    for c, b in ((partial, base), (base, partial)):
+        rec = run_gate(c, b, None, CFG, today=TODAY)
+        step = rec["steps"]["3_rate_metrics"]
+        assert rec["verdict"] == "red" and not step["ok"]
+        assert any("pass_k" in r and "case ids differ" in r and dropped in r for r in step["reasons"]), step["reasons"]
+        assert "pass_k" not in step["details"]  # nothing was bootstrapped on the cases that were left
+
+
 def test_gate_record_hash_is_stable(reports):
     cand, base = reports
     a = run_gate(cand, base, None, CFG, today=date(2026, 11, 24))

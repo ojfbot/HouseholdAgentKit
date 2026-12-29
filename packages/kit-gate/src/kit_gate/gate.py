@@ -27,6 +27,9 @@ from kit_contracts.hashing import canonical_json, sha256_hex
 from kit_eval.stats import paired_bootstrap_lower
 
 RECORD_SCHEMA = "gate-record/0"
+# The report gives this metric for every case it ran, so its case ids must be the same on both sides.
+# The bootstrap pairs on the ids both sides have: without this, a failing case left out of one report stops counting.
+EVERY_CASE_METRIC = "pass_k"
 
 
 @dataclass
@@ -136,6 +139,12 @@ def run_gate(
                 bpc = baseline.get("per_case", {}).get(name)
                 if not cpc or not bpc:
                     reasons.append(f"{name}: per-case values missing")
+                    continue
+                if name == EVERY_CASE_METRIC and set(cpc) != set(bpc):
+                    gone, extra = sorted(set(bpc) - set(cpc)), sorted(set(cpc) - set(bpc))
+                    reasons.append(
+                        f"{name}: case ids differ (only in baseline: {gone}; only in candidate: {extra}); the paired comparison needs identical cases"
+                    )
                     continue
                 if direction == "lower":
                     cpc, bpc = {k: -v for k, v in cpc.items()}, {k: -v for k, v in bpc.items()}
