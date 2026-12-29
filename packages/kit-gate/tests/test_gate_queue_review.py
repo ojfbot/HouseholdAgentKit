@@ -70,6 +70,97 @@ def test_gate_red_on_latency_and_different_case_sets(reports):
     assert run_gate(cand, other, None, CFG, today=date(2026, 11, 24))["verdict"] == "red"
 
 
+# Broken inputs the gate once called green (#55). Each test has the broken setup and a working one next to it.
+TODAY = date(2026, 11, 24)
+P95 = "latency.hello_world_total_s.p95"
+
+
+@pytest.mark.parametrize("flag", ["false", "true", 1])
+def test_gate_red_when_one_part_ok_is_not_the_boolean_true(reports, flag):
+    cand, base = reports
+    diff = {"kind": "experiment", "changed_blocks": ["model", "context"], "one_part_ok": flag}
+    rec = run_gate(cand, base, diff, CFG, today=TODAY)
+    step = rec["steps"]["1_one_part"]
+    assert rec["verdict"] == "red" and not step["ok"]
+    assert "one_part_ok" in step["reasons"][0] and repr(flag) in step["reasons"][0]
+    working = run_gate(cand, base, {"kind": "experiment", "changed_blocks": ["model"], "one_part_ok": True}, CFG, today=TODAY)
+    assert working["verdict"] == "green", working["reasons"]
+
+
+@pytest.mark.parametrize("metric", ["pass_k", "tier0_parity_rate"])
+def test_gate_red_when_case_ids_differ_in_a_metric_given_for_every_case(reports, metric):
+    cand, base = reports
+    assert set(cand["per_case"][metric]) == {c["case_id"] for c in load_cases(ROOT / "data" / "seeds" / "cases")}
+    dropped = sorted(cand["per_case"][metric])[0]
+    failing = copy.deepcopy(cand)
+    failing["per_case"][metric][dropped] = 0.0
+    assert run_gate(failing, base, None, CFG, today=TODAY)["verdict"] == "red"  # the regression, while the case is reported
+    partial = copy.deepcopy(failing)
+    del partial["per_case"][metric][dropped]
+    assert partial["case_set_sha"] == base["case_set_sha"]  # the hash does not show the missing case
+    for c, b in ((partial, base), (base, partial)):
+        rec = run_gate(c, b, None, CFG, today=TODAY)
+        step = rec["steps"]["3_rate_metrics"]
+        assert rec["verdict"] == "red" and not step["ok"]
+        assert any(metric in r and "case ids differ" in r and dropped in r for r in step["reasons"]), step["reasons"]
+        assert metric not in step["details"]  # nothing was bootstrapped on the cases that were left
+
+
+@pytest.mark.parametrize("p95", [float("nan"), float("-inf"), float("inf"), -1.0, True], ids=["nan", "-inf", "inf", "negative", "bool"])
+def test_gate_red_on_a_latency_that_is_not_a_duration(reports, p95):
+    cand, base = reports
+    bad = copy.deepcopy(cand)
+    bad["latency"]["hello_world_total_s"]["p95"] = p95
+    rec = run_gate(bad, base, None, CFG, today=TODAY)
+    step = rec["steps"]["4_latency"]
+    assert rec["verdict"] == "red" and not step["ok"]
+    assert P95 in step["reasons"][0]
+    assert run_gate(cand, base, None, CFG, today=TODAY)["verdict"] == "green"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize("side", ["candidate", "baseline"])
+def test_gate_red_on_a_non_finite_per_case_value(reports, side, value):
+    cand, base = reports
+    bad = copy.deepcopy(cand)
+    case_id = sorted(bad["per_case"]["pass_k"])[0]
+    bad["per_case"]["pass_k"][case_id] = value
+    rec = run_gate(bad, base, None, CFG, today=TODAY) if side == "candidate" else run_gate(cand, bad, None, CFG, today=TODAY)
+    step = rec["steps"]["3_rate_metrics"]
+    assert rec["verdict"] == "red" and not step["ok"]
+    assert any("pass_k" in r for r in step["reasons"]), step["reasons"]
+
+
+def test_gate_red_on_a_non_finite_zero_tolerance_value(reports):
+    cand, base = reports
+    bad = copy.deepcopy(cand)
+    bad["metrics"]["locks"]["value"] = float("nan")
+    rec = run_gate(bad, base, None, CFG, today=TODAY)
+    assert rec["verdict"] == "red" and not rec["steps"]["2_zero_tolerance"]["ok"]
+
+
+@pytest.mark.parametrize(
+    ("line", "broken"),
+    [
+        ("latency.hello_world_total_s.p95: 180", "latency.hello_world_total_s.p95: .nan"),
+        ("latency.hello_world_total_s.p95: 180", "latency.hello_world_total_s.p95: .inf"),
+        ("fail_if_lower_bound_below: -0.01", "fail_if_lower_bound_below: .nan"),
+        ("fail_if_lower_bound_below: -0.01", "fail_if_lower_bound_below: -.inf"),
+        ("resamples: 2000", "resamples: 0"),
+    ],
+    ids=["nan-budget", "inf-budget", "nan-floor", "-inf-floor", "no-resamples"],
+)
+def test_gate_config_whose_numbers_cannot_gate_is_refused(tmp_path, line, broken):
+    text = (ROOT / "bundles" / "gate-config.yaml").read_text()
+    assert line in text
+    path = tmp_path / "gate-config.yaml"
+    path.write_text(text.replace(line, broken))
+    with pytest.raises(ValueError, match="gate config"):  # with such a number, every comparison against it passes
+        GateConfig.load(path)
+    path.write_text(text)
+    assert GateConfig.load(path) == CFG
+
+
 def test_gate_record_hash_is_stable(reports):
     cand, base = reports
     a = run_gate(cand, base, None, CFG, today=date(2026, 11, 24))

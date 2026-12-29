@@ -29,7 +29,11 @@ def bootstrap_ci(xs: Sequence[float], resamples: int = 2000, seed: int = 0, alph
 
 
 def paired_bootstrap_lower(candidate: dict[str, float], baseline: dict[str, float], resamples: int = 2000, seed: int = 0) -> tuple[float, int]:
-    """Lower 95% bound of mean(candidate - baseline) over identical cases. Returns (bound, n_paired)."""
+    """Lower 95% bound of mean(candidate - baseline) over the case ids both sides have. Returns (bound, n_paired).
+
+    An id that only one side has is left out, not counted as a failure: a caller that needs identical cases
+    compares the two id sets first (the gate does, for the metrics given for every case).
+    """
     keys = sorted(set(candidate) & set(baseline))
     diffs = [candidate[k] - baseline[k] for k in keys]
     if not diffs:

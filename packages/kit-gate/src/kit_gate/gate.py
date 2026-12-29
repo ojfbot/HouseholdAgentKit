@@ -1,13 +1,18 @@
 """`kit gate`: deterministic, machine-decided (eval-gates-v0 `gate`, policy owned by Fork D).
 
 Steps:
-  1 one_part      refuse if the bundle diff changes > 1 block (unless kind: release)
+  1 one_part      refuse if the bundle diff changes > 1 block (unless kind: release); the diff's
+                   one_part_ok must be the boolean true
   2 zero_tolerance hard_constraints_carried == 1, locks == 0, unverified_numbers == 0,
                    unlabeled_synthetic_numbers == 0, parity_floors == 0 cells below floor
   3 rate_metrics  paired bootstrap on identical cases, 2000 resamples; fail if the lower 95%
-                   bound of (candidate - baseline) < -0.01 on any rate metric
-  4 latency       fail if any gated p95 exceeds its budget
+                   bound of (candidate - baseline) < -0.01 on any rate metric, if the case ids of a
+                   metric given for every case differ, or if a per-case value is not finite
+  4 latency       fail if any gated p95 exceeds its budget or is not a duration (NaN, infinite, negative)
   5 record        gate record (inputs, report hashes, verdict) for the PR and LangSmith kit-eval
+
+Inputs that cannot be judged are RED, never skipped (#55): a comparison with NaN is false, a non-empty
+string is truthy, and a bootstrap over the cases both sides share hides a case one side left out.
 
 Missing metric policy (IQ proposal, queued as Q-I-2): a missing zero-tolerance metric is RED
 unless gate-config lists a waiver with an owner and an expiry date; an expired waiver is RED.
@@ -16,6 +21,7 @@ Green always lists the waivers it relied on, so "green" is never silent about a 
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -27,6 +33,10 @@ from kit_contracts.hashing import canonical_json, sha256_hex
 from kit_eval.stats import paired_bootstrap_lower
 
 RECORD_SCHEMA = "gate-record/0"
+# The report gives these metrics for every case it ran, so their case ids must be the same on both sides.
+# The bootstrap pairs on the ids both sides have: without this, a failing case left out of one report stops counting.
+# The tier and regret metrics are given for some cases only (no feasible world, no cart), so they are not listed here.
+EVERY_CASE_METRICS = ("pass_k", "tier0_parity_rate")
 
 
 @dataclass
@@ -45,7 +55,7 @@ class GateConfig:
         text = Path(path).read_text()
         d = yaml.safe_load(text)
         g = d["gate"]
-        return cls(
+        cfg = cls(
             zero_tolerance={k: float(v["eq"]) for k, v in g["zero_tolerance"].items()},
             rate_metrics=dict(g["rate_metrics"]),
             resamples=int(g["bootstrap"]["resamples"]),
@@ -55,6 +65,15 @@ class GateConfig:
             waivers=list(g.get("waivers", [])),
             raw_sha=sha256_hex(text),
         )
+        # A comparison with NaN or an infinity is never true, and zero resamples give a lower bound of 0: each passes everything.
+        bad = [f"latency_p95_s.{k}: {v!r}" for k, v in cfg.latency_budgets.items() if not math.isfinite(v)]
+        if not math.isfinite(cfg.min_lower_bound):
+            bad.append(f"bootstrap.fail_if_lower_bound_below: {cfg.min_lower_bound!r}")
+        if cfg.resamples < 1:
+            bad.append(f"bootstrap.resamples: {cfg.resamples}")
+        if bad:
+            raise ValueError(f"gate config {path}: cannot gate on {'; '.join(bad)}")
+        return cfg
 
 
 @dataclass
@@ -79,7 +98,7 @@ def _dig(report: dict[str, Any], dotted: str) -> float | None:
         if not isinstance(cur, dict) or part not in cur:
             return None
         cur = cur[part]
-    return float(cur) if isinstance(cur, (int, float)) else None
+    return float(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else None  # JSON true is not 1 second
 
 
 def run_gate(
@@ -97,8 +116,13 @@ def run_gate(
     if bundle_diff is None:
         steps.append(Step("1_one_part", True, ["no bundle diff supplied: same bundle (code-only PR)"]))
     else:
-        ok = bool(bundle_diff.get("one_part_ok"))
-        steps.append(Step("1_one_part", ok, [] if ok else [f"experiment changes {bundle_diff.get('changed_blocks')}; one block per experiment"], bundle_diff))
+        flag = bundle_diff.get("one_part_ok")
+        ok = flag is True  # the boolean only: the string "false" is truthy
+        if flag is False:
+            why = [f"experiment changes {bundle_diff.get('changed_blocks')}; one block per experiment"]
+        else:
+            why = [f"bundle diff's one_part_ok is {flag!r}, not true or false; the one-part rule cannot be read from it"]
+        steps.append(Step("1_one_part", ok, [] if ok else why, bundle_diff))
 
     # 2 ---------------------------------------------------------------- zero tolerance
     reasons, det = [], {}
@@ -132,6 +156,16 @@ def run_gate(
                 if not cpc or not bpc:
                     reasons.append(f"{name}: per-case values missing")
                     continue
+                if name in EVERY_CASE_METRICS and set(cpc) != set(bpc):
+                    gone, extra = sorted(set(bpc) - set(cpc)), sorted(set(cpc) - set(bpc))
+                    reasons.append(
+                        f"{name}: case ids differ (only in baseline: {gone}; only in candidate: {extra}); the paired comparison needs identical cases"
+                    )
+                    continue
+                odd = sorted({k for pc in (cpc, bpc) for k, v in pc.items() if not math.isfinite(v)})
+                if odd:  # one NaN or infinity makes the lower bound NaN, and NaN < the floor is false
+                    reasons.append(f"{name}: per-case value is not finite for {odd}")
+                    continue
                 if direction == "lower":
                     cpc, bpc = {k: -v for k, v in cpc.items()}, {k: -v for k, v in bpc.items()}
                 lo, n = paired_bootstrap_lower(cpc, bpc, cfg.resamples, cfg.seed)
@@ -151,6 +185,10 @@ def run_gate(
                 det[path] = "waived"
                 continue
             reasons.append(f"{path}: missing")
+            continue
+        if not math.isfinite(v) or v < 0:  # NaN > budget is false, so NaN would pass the comparison below
+            det[path] = v if math.isfinite(v) else repr(v)  # keep the record valid JSON
+            reasons.append(f"{path}: {v!r} is not a duration")
             continue
         det[path] = v
         if v > budget:
